@@ -502,6 +502,8 @@ class TrajectoryV2Writer:
                               effective_frame="next_successful_frame")
 
     def _open_chunk(self) -> None:
+        if getattr(self, '_release_pending', None) is not None:
+            raise RuntimeError('trajectory handle cleanup pending; close explicitly')
         if self._chunk_handle is not None:
             return
         seq = self._next_seq
@@ -548,6 +550,8 @@ class TrajectoryV2Writer:
             return TrajectoryWriteResultV2(False, "STEP_INCOMPLETE", int(step), detail=str(exc))
 
     def finalize_chunk(self) -> TrajectoryWriteResultV2:
+        if getattr(self, '_release_pending', None) is not None:
+            return self.release_unsealed(self._release_pending)
         if self._chunk_handle is None:
             return TrajectoryWriteResultV2(True, "NO_OPEN_CHUNK")
         handle, partial, seq, frames = self._chunk_handle, self._chunk_partial, self._chunk_seq, tuple(self._chunk_step_frames)
@@ -571,19 +575,47 @@ class TrajectoryV2Writer:
             self._chunk_step_frames = []
             return TrajectoryWriteResultV2(True, "CHUNK_FINALIZED")
         except Exception as exc:
+            self._diagnostic("CHUNK_FINALIZE_FAILED", str(exc), seq=seq)
+            return self.release_unsealed(
+                TrajectoryWriteResultV2(False, "CHUNK_FINALIZE_FAILED", detail=str(exc)))
+
+    def release_unsealed(self, result=None) -> TrajectoryWriteResultV2:
+        """Release a failed/fenced optional tail without publishing evidence.
+
+        A failed seal is not retried as a successful seal. Only an unconfirmed
+        live handle remains reachable for explicit resource-cleanup retry.
+        """
+        if result is None:
+            result = getattr(self, '_release_pending', None)
+        if result is None:
+            result = TrajectoryWriteResultV2(False, 'CHUNK_FINALIZE_FAILED', detail='seal unavailable during cleanup')
+        handle = self._chunk_handle
+        if handle is not None and not handle.closed:
             try:
-                if not handle.closed:
-                    handle.close()
-            except Exception:
-                pass
+                handle.close()
+            except Exception as exc:
+                self._diagnostic('CHUNK_RELEASE_FAILED', str(exc), seq=self._chunk_seq)
+        if handle is None or handle.closed:
             self._chunk_handle = self._chunk_partial = self._chunk_seq = None
             self._chunk_step_frames = []
-            self._diagnostic("CHUNK_FINALIZE_FAILED", str(exc), seq=seq)
-            return TrajectoryWriteResultV2(False, "CHUNK_FINALIZE_FAILED", detail=str(exc))
+            self._release_pending = None
+        else:
+            self._release_pending = result
+        return result
 
     def close(self) -> TrajectoryWriteResultV2:
         """Seal the active tail; successful close leaves no partial chunk."""
         return self.finalize_chunk()
+
+    def close_checked(self) -> TrajectoryWriteResultV2:
+        result = self.close()
+        self.require_released()
+        return result
+
+    def require_released(self) -> None:
+        if self._chunk_handle is not None:
+            from torment_service.resource_cleanup import ResourceCloseError
+            raise ResourceCloseError([('trajectory file', RuntimeError('handle cleanup pending'))], released=False)
 
 
 class TrajectoryV2Verifier:

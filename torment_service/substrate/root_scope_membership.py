@@ -767,3 +767,6 @@ __all__ = [
     "WITNESS_PROVENANCE_EXTERNAL_ISSUED",
     "WITNESS_PROVENANCE_QUALIFICATION_TEST",
 ]
+
+from .local_policy import connection_method_maintenance as _connection_method_maintenance
+RootScopeMembershipService.retire = _connection_method_maintenance(RootScopeMembershipService.retire)

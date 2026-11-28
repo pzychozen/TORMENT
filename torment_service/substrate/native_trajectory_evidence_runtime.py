@@ -133,7 +133,13 @@ class NativeTrajectoryEvidenceRuntime:
             log.debug("Traj classify event write skipped: %s", exc)
 
     def close(self) -> None:
-        """Seal only the selected V2 tail; all close failures remain diagnostic."""
+        """Best-effort optional seal, retaining an unresolved file for retry."""
+        self._close(checked=False)
+
+    def close_checked(self) -> None:
+        self._close(checked=True)
+
+    def _close(self, *, checked: bool) -> None:
         if self.trajectory_format != "v2":
             return
         try:
@@ -143,6 +149,12 @@ class NativeTrajectoryEvidenceRuntime:
                 log.debug("Trajectory V2 close incomplete: %s", result.detail)
         except Exception as exc:
             log.debug("Trajectory V2 close skipped: %s", exc)
+            # A fenced evidence effect must not publish a seal. Releasing its
+            # existing file handle is still necessary and grants no write token.
+            if checked:
+                self._writer.release_unsealed()
+        if checked:
+            self._writer.require_released()
 
     def reset_boundary_facts_for_testing(self) -> tuple[int | None, int | None]:
         """Expose retained V2 reset facts without adding a native reset owner."""
@@ -201,11 +213,26 @@ class NativePrivateTrajectoryEvidenceProcessState:
 
     def close(self) -> None:
         """Seal every private writer when its containing process owner closes."""
+        self._close(checked=False)
+
+    def close_checked(self) -> None:
+        self._close(checked=True)
+
+    def _close(self, *, checked: bool) -> None:
+        from torment_service.resource_cleanup import ResourceCloseError
+        errors = []
         with self._lock:
-            runtimes = tuple(item[2] for item in self._runtimes.values())
-            self._runtimes.clear()
-        for runtime in runtimes:
-            runtime.close()
+            for key, item in tuple(self._runtimes.items()):
+                runtime = item[2]
+                try:
+                    runtime.close_checked()
+                except Exception as error:
+                    errors.append(('trajectory runtime', error))
+                    log.debug('Trajectory runtime release incomplete: %s', error)
+                else:
+                    del self._runtimes[key]
+        if checked and errors:
+            raise ResourceCloseError(errors, released=not self._runtimes)
 
 
 __all__ = [

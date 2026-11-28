@@ -289,12 +289,14 @@ class NativePublicMutationReceiptStore:
 
     @contextmanager
     def _open(self, workspace_id: str, agent_id: str):
-        scope = self._receipt_scope(workspace_id, agent_id)
-        with open_existing_native_core_connection(self._owner.authority_facts.core_database_path) as opened:
-            metadata = require_current_schema(opened.connection)
-            if native_id_from_bytes(metadata.core_id) != self._owner.authority_facts.core_id:
-                raise PublicMutationReceiptError("active native core differs from receipt core")
-            yield opened.connection, scope.idempotency_namespace_id
+        from .admitted_runtime import owner_operation
+        with owner_operation(self._owner, workspace_id, agent_id, kind='receipt'):
+            scope = self._receipt_scope(workspace_id, agent_id)
+            with open_existing_native_core_connection(self._owner.authority_facts.core_database_path) as opened:
+                metadata = require_current_schema(opened.connection)
+                if native_id_from_bytes(metadata.core_id) != self._owner.authority_facts.core_id:
+                    raise PublicMutationReceiptError("active native core differs from receipt core")
+                yield opened.connection, scope.idempotency_namespace_id
 
     def _receipt_scope(self, workspace_id: str, agent_id: str):
         # The admitted private-agent scope exists independently of a later

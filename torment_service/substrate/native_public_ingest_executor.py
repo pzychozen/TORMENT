@@ -146,7 +146,7 @@ class NativeFabricIngestStorageAdapter:
                 _detect_canon_conflict(incoming, existing, similarity)[0]
             ),
         )
-        with self._owner.open_write_context(workspace_id=prepared.workspace_id) as context:
+        with self._owner._write_operation(workspace_id=prepared.workspace_id) as context:
             attempt = context.route(request, _test_stop_after=_test_stop_after)
         if not attempt.qualification.eligible or attempt.result is None:
             if (
@@ -368,7 +368,7 @@ class NativePublicIngestExecutor:
                 # is not part of I4B-2's frozen created-only true-split tail.
                 bridge_suggestions_required=False,
             )
-        with self._owner.open_post_write_context(configuration=configuration) as post_write:
+        with self._owner._post_write_operation(configuration=configuration) as post_write:
             post = post_write.run(
                 context,
                 route_witness=NativePostWriteRouteWitness(route_result, route_key),

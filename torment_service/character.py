@@ -369,10 +369,12 @@ class CharacterStore:
             return CharacterSeed.from_dict(json.load(f))
 
     def save_seed(self, workspace_id: str, seed: CharacterSeed) -> None:
-        p = self._seed_path(workspace_id, seed.seed_id)
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(seed.to_dict(), f, indent=2, sort_keys=True)
+        from .substrate.admitted_runtime import definition_write
+        with definition_write(self):
+            p = self._seed_path(workspace_id, seed.seed_id)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(seed.to_dict(), f, indent=2, sort_keys=True)
 
     # -- State paths --
 

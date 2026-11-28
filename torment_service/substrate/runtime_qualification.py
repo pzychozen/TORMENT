@@ -89,10 +89,23 @@ def inspect_runtime(
 
 def qualify_runtime(**kwargs: Any) -> RuntimeQualificationResult:
     """Return qualified runtime facts or fail closed with a substrate error."""
+    from .live_session import qualified_session
+    session = qualified_session(namespace=False) if set(kwargs) <= {"policy"} else None
+    if session is not None:
+        require_live_runtime_policy(kwargs.get("policy"))
+        session.statistics["runtime_reuses"] += 1
+        return session.qualification
     result = inspect_runtime(**kwargs)
     if not result.runtime_admissible:
         raise SubstrateRuntimeIneligible(result.reason)
     return result
+
+
+def require_live_runtime_policy(policy):
+    """Only the exact frozen policy can use the owner's default witness."""
+    if policy is not None and (type(policy) is not RuntimeQualificationPolicy
+            or policy.admissible_sqlite_versions != frozenset({QUALIFIED_SQLITE_RUNTIME})):
+        raise SubstrateConfigurationError('live owner runtime policy differs from its qualified policy')
 
 
 def _probe_sqlite(

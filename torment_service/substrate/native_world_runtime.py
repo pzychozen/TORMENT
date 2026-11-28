@@ -6,6 +6,7 @@ already-qualified connection only long enough to verify current native memory
 truth and synchronize the process-local world.
 """
 from __future__ import annotations
+from .live_session import namespace_boundary
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -256,6 +257,7 @@ class NativeWorldRuntime(WorldRuntimePort):
                 new_scope.entries[source.eid] = _WorldEntry(
                     entity, source.object_id, source.revision_id, source.revision_ordinal,
                 )
+        namespace_boundary('world-initialize')
         self._process_state.initialize(
             core_id=self._core_id, namespace=self._namespace, scope=new_scope,
         )
@@ -301,6 +303,7 @@ class NativeWorldRuntime(WorldRuntimePort):
             if actual != (*expected, eid):
                 raise SubstrateInvariantViolation("fresh native world source is not the sole ordered topology append")
             entity = _entity_from_source(source, born_step=born_step, channel=channel, fresh=True)
+            namespace_boundary('world-register')
             scope.world.entities.append(entity)
             scope.entries[eid] = _WorldEntry(
                 entity, source.object_id, source.revision_id, source.revision_ordinal,
@@ -358,6 +361,7 @@ class NativeWorldRuntime(WorldRuntimePort):
             # This is the intentional legacy quirk: an ordinary successor
             # resets live kinematics from complete durable payload, while every
             # trail/history/classification carrier remains in place.
+            namespace_boundary('world-reinforcement')
             entity.pos = _payload_vec3(source.payload, "pos", fallback="seed_pos0")
             entity.vel = _payload_vec3(source.payload, "vel", fallback="seed_v0")
             entity.vel0 = _payload_vec3(source.payload, "vel0", fallback="vel")
@@ -383,6 +387,7 @@ class NativeWorldRuntime(WorldRuntimePort):
             if entry is None:
                 raise SubstrateInvariantViolation("native trajectory genesis source is absent")
             try:
+                namespace_boundary('trajectory-genesis')
                 evidence.write_genesis(entry.entity)
             except Exception as exc:
                 log.debug("Trajectory genesis skipped for eid=%s: %s", eid, exc)
@@ -417,9 +422,11 @@ class NativeWorldRuntime(WorldRuntimePort):
                 raise SubstrateInvariantViolation(
                     "native world has an unacknowledged materialized diagnostic successor"
                 )
+            namespace_boundary('world-advance')
             scope.world.step()
             if trajectory_evidence is not None:
                 try:
+                    namespace_boundary('trajectory-step')
                     trajectory_evidence.write_step(tuple(scope.world.entities), step=int(step))
                 except Exception as exc:
                     log.debug("Trajectory log skipped at step=%s: %s", step, exc)
@@ -430,6 +437,7 @@ class NativeWorldRuntime(WorldRuntimePort):
                 if not entity.alive:
                     continue
                 label = str(classify_trajectory(entity.r_history))
+                namespace_boundary('world-classification')
                 entity.payload["traj_label"] = label
                 entity.payload["traj_last_classify_step"] = int(step)
                 entry.diagnostic = _WorldDiagnosticOverlay(
@@ -437,6 +445,7 @@ class NativeWorldRuntime(WorldRuntimePort):
                 )
                 if trajectory_evidence is not None:
                     try:
+                        namespace_boundary('trajectory-classification')
                         trajectory_evidence.write_classification_event(
                             entity, step=int(step), label=label,
                         )

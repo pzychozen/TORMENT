@@ -289,3 +289,35 @@ def recover_active_native_genesis(*, data_root, workspace_id=None, expected_comp
         raise
     except Exception as exc:
         raise NativeGenesisRecoveryRefused("fresh Genesis runtime evidence is invalid or unavailable") from exc
+
+
+def _project_recovered_genesis_workspace(authority, workspace_id):
+    """Build only value wrappers from this call's freshly validated authority.
+
+    This is not a recovery or authorization boundary. Its owner caller must
+    finish full Genesis recovery and agreement comparison in the same call;
+    neither this authority nor its success may be reused by a later operation.
+    """
+    try:
+        completion = authority.completion
+        plans = tuple(p.payload() for p in completion.runtime_scope_plans)
+        runtimes = tuple(i5._runtime_scope(p) for p in plans)
+        routes = tuple(NativeFabricRoutingScope(scope, UUID(p["scope_plan"]["motif_alias_namespace_id"]),
+            UUID(p["scope_plan"]["motif_identity_namespace_id"]), UUID(p["scope_plan"]["membership_identity_namespace_id"]),
+            UUID(p["scope_plan"]["idempotency_namespace_id"])) for p, scope in zip(plans, runtimes, strict=True))
+        lane = NativeRepresentationLane(**completion.expanded_intent.payload()["representation_lane"])
+        selected = [(p, scope, routing) for p, scope, routing in zip(plans, runtimes, routes, strict=True)
+                    if scope.workspace_id == workspace_id]
+        if not isinstance(workspace_id, str) or not workspace_id or not selected:
+            raise NativeGenesisRecoveryRefused("Genesis workspace is not explicitly admitted")
+        scopes = tuple(RecoveredActiveExistingWorkspaceNativeMultiScopeScope(RecoveredExistingWorkspaceNativeMultiScopeScope(
+            authority.core_database_path, completion.native_core_id, lane, scope, routing)) for _, scope, routing in selected)
+        descriptor = _GenesisWorkspacePlan(completion.admission_identity_digest, {"lanes": [
+            {"plan": {**p["scope_plan"], "agent_id": p["scope_key"]["agent_id"], "domain_id": p["scope_key"]["domain_id"]}}
+            for p, _, _ in selected]})
+        return RecoveredNativeGenesisWorkspace(authority.core_database_path, completion.native_core_id,
+            workspace_id, lane, descriptor, scopes)
+    except NativeGenesisRecoveryRefused:
+        raise
+    except Exception as exc:
+        raise NativeGenesisRecoveryRefused("fresh Genesis runtime evidence is invalid or unavailable") from exc

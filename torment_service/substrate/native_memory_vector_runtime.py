@@ -425,10 +425,13 @@ class NativeMemoryVectorRuntime:
         """
         if not rows:
             return ()
-        if self._connection.in_transaction:
+        from .admitted_phase import read_snapshot
+        owned_snapshot = read_snapshot(self._connection)
+        if self._connection.in_transaction and owned_snapshot is None:
             raise SubstrateInvariantViolation("native vector projection requires a fresh read transaction")
         try:
-            self._connection.execute("BEGIN")
+            if owned_snapshot is None:
+                self._connection.execute("BEGIN")
             witnesses = tuple(CurrentCompatEmbeddingWitness(
                 row.eid,
                 row.object_id,
@@ -460,10 +463,11 @@ class NativeMemoryVectorRuntime:
                     or source.semantic_scope_id != self._configuration.scope.semantic_scope_id
                 ):
                     raise SubstrateInvariantViolation("selected native vector projection contradicts its witness")
-            self._connection.execute("COMMIT")
+            if owned_snapshot is None:
+                self._connection.execute("COMMIT")
             return sources
         except (SubstrateError, TypeError, ValueError, sqlite3.Error):
-            if self._connection.in_transaction:
+            if self._connection.in_transaction and owned_snapshot is None:
                 self._connection.execute("ROLLBACK")
             return None
 

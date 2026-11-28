@@ -1039,27 +1039,55 @@ class MemoryGraph:
                     log.debug("Trajectory classification skipped for eid=%s: %s", getattr(ent, "eid", "?"), e)
 
     def close(self) -> None:
-        """Release shard memmaps held by this graph. Idempotent.
+        self._close(checked=False)
 
-        Required on Windows before the data directory can be removed:
-        numpy memmap objects in the embedding shard writer/reader hold
-        OS file handles open until explicitly released.
-        """
-        if self._trajectory_format == "v2":
+    def close_checked(self) -> None:
+        self._close(checked=True)
+
+    def _close(self, *, checked: bool) -> None:
+        from .resource_cleanup import ResourceCloseError, close_owned
+        errors = []
+        done = self.__dict__.setdefault('_released_components', set())
+        if self._trajectory_format == 'v2' and 'trajectory' not in done:
             try:
-                with self._trajectory_effect("trajectory_v2_close"):
-                    self.traj.close()
-            except Exception as e:
-                log.debug("Trajectory V2 close skipped: %s", e)
-        if self._trajectory_authority is not None:
+                with self._trajectory_effect('trajectory_v2_close'):
+                    result = self.traj.close()
+                if not result.ok:
+                    log.debug('Trajectory V2 close incomplete: %s', result.detail)
+            except Exception as error:
+                log.debug('Trajectory V2 close skipped: %s', error)
+                if checked:
+                    self.traj.release_unsealed()
+            if checked:
+                try:
+                    self.traj.require_released()
+                except Exception as error:
+                    errors.append(('trajectory file', error))
+                else:
+                    done.add('trajectory')
+        # This token acknowledgement is optional evidence, not a retained file.
+        # Do not acknowledge release while its writer still has a live handle.
+        if self._trajectory_authority is not None and (not checked or not errors) and 'authority' not in done:
             try:
                 self._trajectory_authority.close()
-            except Exception as e:
-                log.debug("Trajectory authority close skipped: %s", e)
-        if self._shard_writer is not None:
-            self._shard_writer.close()
-        if self._shard_reader is not None:
-            self._shard_reader.close()
+            except Exception as error:
+                log.debug('Trajectory authority close skipped: %s', error)
+            else:
+                if checked: done.add('authority')
+        for name in ('_shard_writer', '_shard_reader'):
+            resource = getattr(self, name, None)
+            if resource is None or (checked and name in done):
+                continue
+            try:
+                close_owned(resource, checked=checked)
+            except Exception as error:
+                errors.append((name, error))
+                if checked and getattr(error, 'resources_released', False):
+                    done.add(name)
+            else:
+                if checked: done.add(name)
+        if errors:
+            raise ResourceCloseError(errors, released=all(getattr(e, 'resources_released', False) for _, e in errors))
 
     def __enter__(self) -> "MemoryGraph":
         return self

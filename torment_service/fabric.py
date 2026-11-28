@@ -9044,12 +9044,31 @@ class TormentFabric:
         TemporaryDirectory. Idempotent -- safe to call multiple times. After
         close(), persistent state held only in the temp directory is gone.
         """
+        strict = getattr(self, '_coordination_cleanup_required', False)
+        errors = []
+        from .resource_cleanup import close_owned
+        done = self.__dict__.setdefault('_released_resources', set())
+
+        def release(resource):
+            if strict and id(resource) in done:
+                return
+            try:
+                close_owned(resource, checked=strict)
+            except Exception as error:
+                if strict and getattr(error, 'resources_released', False):
+                    done.add(id(resource))
+                raise
+            else:
+                if strict: done.add(id(resource))
+
         manager = getattr(self, "brainvision_lifecycle", None)
-        if manager is not None:
+        if manager is not None and (not strict or 'brainvision' not in done):
             try:
                 manager.shutdown()
+                if strict: done.add('brainvision')
             except Exception as e:
                 log.debug("Brainvision lifecycle shutdown failed during fabric close: %s", e)
+                if strict: errors.append(('brainvision', e))
 
         # Close per-agent SQLite indexes BEFORE tmpdir cleanup so
         # Windows can unlink memory_index.sqlite. IndexManager.close()
@@ -9059,10 +9078,12 @@ class TormentFabric:
             for idx in list(sqlite_indexes.values()):
                 if idx is not None:
                     try:
-                        idx.close()
+                        release(idx)
                     except Exception as e:
                         self._log.debug("SQLite index close failed during fabric close: %s", e)
-            sqlite_indexes.clear()
+                        if strict: errors.append(('sqlite index', e))
+            if not strict or not errors:
+                sqlite_indexes.clear()
 
         # Cached private and shared graphs are Fabric-owned.  Their shard
         # reader/writer memmaps must be closed before Windows can clean up a
@@ -9075,9 +9096,10 @@ class TormentFabric:
                 return
             closed_graph_ids.add(id(graph))
             try:
-                graph.close()
+                release(graph)
             except Exception as e:
                 self._log.debug("MemoryGraph close failed during fabric close: %s", e)
+                if strict: errors.append(('memory graph', e))
 
         for graph in list(getattr(self, "private_graphs", {}).values()):
             _close_owned_graph(graph)
@@ -9092,12 +9114,14 @@ class TormentFabric:
             for store in list(deep_stores.values()):
                 if store is not None:
                     try:
-                        store.close()
+                        release(store)
                     except Exception as e:
                         self._log.debug(
                             "DeepMemoryStore close failed during fabric close: %s", e
                         )
-            deep_stores.clear()
+                        if strict: errors.append(('deep store', e))
+            if not strict or not errors:
+                deep_stores.clear()
 
         kernel_contexts = getattr(self, "_kernel_contexts", None)
         if kernel_contexts is not None:
@@ -9107,15 +9131,21 @@ class TormentFabric:
             agent_states.clear()
 
         tmpdir = getattr(self, "_memory_tmpdir", None)
-        if tmpdir is not None:
+        if tmpdir is not None and (not strict or not errors):
             try:
                 tmpdir.cleanup()
-            except Exception:
+            except Exception as error:
+                if strict: errors.append(('temporary directory', error))
                 # Windows may hold open handles (numpy memmap, sqlite);
                 # cleanup is best-effort here. tempfile's own finalizer
                 # will retry at garbage collection.
                 pass
-            self._memory_tmpdir = None
+            if not strict or not errors:
+                self._memory_tmpdir = None
+
+        if errors:
+            from .substrate.live_cleanup import LiveCleanupError
+            raise LiveCleanupError(errors, released=False) from errors[0][1]
 
     def __enter__(self) -> "TormentFabric":
         return self

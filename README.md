@@ -83,6 +83,14 @@ The research direction is to understand how deeply or softly an AI can inhabit a
 
 ---
 
+## Windows local memory gateway
+
+The explicit `run_local.cmd --mode fast-solo` interface supports one admitted
+Genesis private character on qualified same-account local Windows setups.
+See [setup, operation, cleanup and backup instructions](docs/FAST_LOCAL_RUNTIME.md).
+Existing REST/MCP/chat clients retain their standard routes and are not
+automatically accelerated. Original schema and keyed receipts need no migration.
+
 ## What it looks like
 
 TORMENT is primarily a memory substrate, not a hosted app or dashboard.

@@ -267,11 +267,19 @@ class EmbeddingShardWriter:
         removed: numpy.memmap holds the underlying mmap.mmap (and
         thus the OS file handle) until explicitly released.
         """
+        self._close(checked=False)
+
+    def close_checked(self) -> None:
+        self._close(checked=True)
+
+    def _close(self, *, checked: bool) -> None:
+        errors = []
         arr = self._active_mmap
         if arr is not None:
             try:
                 arr.flush()  # r+ mode may have buffered writes
-            except Exception:
+            except Exception as error:
+                errors.append(('memmap flush', error))
                 _log.debug(
                     "Ignoring memmap flush failure during writer close",
                     exc_info=True,
@@ -280,12 +288,17 @@ class EmbeddingShardWriter:
             if underlying is not None:
                 try:
                     underlying.close()
-                except Exception:
+                except Exception as error:
+                    errors.append(('mmap close', error))
                     _log.debug(
                         "Ignoring mmap close failure during writer close",
                         exc_info=True,
                     )
-            self._active_mmap = None
+            if underlying is None or underlying.closed:
+                self._active_mmap = None
+        if checked and errors:
+            from .resource_cleanup import ResourceCloseError
+            raise ResourceCloseError(errors, released=self._active_mmap is None)
 
     def __enter__(self) -> "EmbeddingShardWriter":
         return self
@@ -456,22 +469,36 @@ class EmbeddingShardReader:
         release each cached shard before clearing the dict so
         the storage directory becomes removable.
         """
-        for arr in list(self._shard_cache.values()):
+        self._clear_cache(checked=False)
+
+    def _clear_cache(self, *, checked: bool) -> None:
+        errors = []
+        for key, arr in list(self._shard_cache.items()):
             underlying = getattr(arr, "_mmap", None)
             if underlying is not None:
                 try:
                     underlying.close()
-                except Exception:
+                except Exception as error:
+                    errors.append(('cached shard mmap', error))
                     _log.debug(
                         "Ignoring cached shard mmap close failure",
                         exc_info=True,
                     )
-        self._shard_cache.clear()
-        self._map_cache.clear()
+            if underlying is None or underlying.closed:
+                del self._shard_cache[key]
+                self._map_cache.pop(key, None)
+        if not self._shard_cache:
+            self._map_cache.clear()
+        if checked and errors:
+            from .resource_cleanup import ResourceCloseError
+            raise ResourceCloseError(errors, released=not self._shard_cache)
 
     def close(self) -> None:
         """Alias for clear_cache(); idempotent."""
         self.clear_cache()
+
+    def close_checked(self) -> None:
+        self._clear_cache(checked=True)
 
     def __enter__(self) -> "EmbeddingShardReader":
         return self

@@ -189,6 +189,8 @@ class NativeCharacterDriftRuntime:
             current_step=request.current_step,
             previous_state=prior,
         )
+        from .live_session import namespace_boundary
+        namespace_boundary('character-state-persist')
         persist_character_drift_state(
             store=self._store, workspace_id=request.workspace_id, agent_id=request.agent_id,
             seed_id=seed_id, previous_state=prior, current_step=request.current_step, drift=drift,

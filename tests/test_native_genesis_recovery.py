@@ -458,39 +458,38 @@ def test_root_v2_still_recovers_without_descriptor_and_requires_disposition_rece
 
 
 def startup_function_namespace(events):
-    """Execute the actual startup function with inert compatibility surfaces.
-
-    Selector resolution and NativeProductionResourceOwner remain real. Only the
-    subsequent Fabric/public facade constructors are inert; no service starts.
-    """
-    path = Path(__file__).parents[1] / "torment_service/public_runtime.py"
-    tree = ast.parse(path.read_text(encoding="utf8"))
-    function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "create_public_runtime")
+    from torment_service import public_runtime as public
+    real_owner = public.NativeProductionResourceOwner
     class Owner:
         @staticmethod
         def from_native_agreement(**kwargs):
-            owner = NativeProductionResourceOwner.from_native_agreement(**kwargs)
+            owner = real_owner.from_native_agreement(**kwargs)
             events.append("owner")
             return owner
-    class Fabric:
+    class Fabric(public.TormentFabric):
         character_store = None
         def __init__(self, **kwargs):
+            self.data_dir = kwargs['data_dir']
             events.append("fabric")
+        def _install_legacy_materialization_fence(self, fence):
+            self.fence = fence
         def close(self):
             pass
-    def facade(**kwargs):
-        return SimpleNamespace(**kwargs)
-    from torment_service.substrate.deployment_types import NativeGenesisCompletionWitness, RootAdmissionCompletionWitness
-    namespace = dict(Path=Path, _RUNTIME_LOCK=threading.RLock(), _RUNTIME_CONFIGURATION={}, _RUNTIME_CACHE={},
-        resolve_deployment_agreement=selector.resolve_deployment_agreement,
-        inspect_contained_core_deployment=maintenance.inspect_contained_core_deployment,
-        DeploymentResolutionMode=DeploymentResolutionMode, NativeGenesisCompletionWitness=NativeGenesisCompletionWitness,
-        RootAdmissionCompletionWitness=RootAdmissionCompletionWitness, NativeProductionResourceOwner=Owner,
-        TormentFabric=Fabric, PublicTormentRuntime=facade, NativePublicTormentRuntime=facade,
-        PublicRuntimeMode=SimpleNamespace(LEGACY="LEGACY"), PublicRuntimeStartupRefused=RuntimeError)
-    future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[future, function], type_ignores=[])), str(path), "exec"), namespace)
-    return namespace
+    def actual_entry(root, configuration):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(public, 'TormentFabric', Fabric)
+            patch.setattr(public, 'NativeProductionResourceOwner', Owner)
+            return public.create_public_runtime(root, configuration)
+    return {'create_public_runtime': actual_entry}
+
+
+@pytest.fixture(autouse=True)
+def close_actual_startup_wrapper():
+    from torment_service import public_runtime as public
+    before = set(public._RUNTIME_CACHE)
+    yield
+    for root in set(public._RUNTIME_CACHE) - before:
+        public.close_public_runtime(root)
 
 
 @pytest.mark.parametrize("family", ["genesis-disabled", "genesis-enabled", "root-v2", "v1"])

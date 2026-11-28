@@ -208,11 +208,13 @@ class IdentityStore:
         )
 
     def save(self, ident: AgentIdentity) -> None:
-        p = self._path(ident.workspace_id, ident.agent_id)
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        ident.updated_ts = _now_ts()
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(ident.to_dict(), f, indent=2, sort_keys=True)
+        from .substrate.admitted_runtime import identity_write
+        with identity_write(self,ident):
+            p = self._path(ident.workspace_id, ident.agent_id)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            ident.updated_ts = _now_ts()
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(ident.to_dict(), f, indent=2, sort_keys=True)
 
     def create(self, workspace_id: str, agent_id: str, seed: Optional[Dict[str, Any]] = None) -> AgentIdentity:
         seed = seed or DEFAULT_AGENT_SEED

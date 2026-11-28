@@ -5,6 +5,7 @@ prepare an immutable qualification profile and external side-store bindings,
 then explicitly supply the native route result that precedes ``run``.
 """
 from __future__ import annotations
+from .live_session import namespace_boundary
 
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -557,24 +558,35 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
             _revalidate_capability_for_route(self._capability, connection)
             self._validate_context_and_route(connection, context, witness)
             deps = self._bind_dependencies(connection, context, witness)
+            namespace_boundary('post-write-consumers')
             consumers = LegacyFabricPostWriteAdapter(deps)
             if context.storage_outcome is PostWriteStorageOutcome.CREATED_NEW:
+                namespace_boundary('consumer-contradiction')
                 consumers._run_contradiction_surface(context)
+                namespace_boundary('consumer-srg')
                 consumers._run_srg_collision(context)
+                namespace_boundary('consumer-hivemind')
                 consumers._run_hivemind(context)
                 if self._configuration.motif_suggestion_maintenance_required:
+                    namespace_boundary('consumer-motif')
                     consumers._run_motif_maintenance_and_anchors(context)
                 else:
+                    namespace_boundary('consumer-derived')
                     consumers._run_derived_memory(context)
+            namespace_boundary('consumer-world')
             if self._private_trajectory_evidence_enabled:
                 self._run_private_world_and_trajectory(consumers, context)
             else:
                 consumers._run_world_step(context)
+            namespace_boundary('consumer-character')
             consumers._run_character_drift(context)
             if self._private_checkpoint_snapshot_enabled:
+                namespace_boundary('consumer-checkpoint')
                 self._run_private_checkpoint_snapshot(connection, context)
+            namespace_boundary('consumer-proposal')
             proposal_id = consumers._run_proposal(context)
             if self._private_bridge_suggestions_enabled:
+                namespace_boundary('consumer-bridges')
                 consumers._run_bridges(context)
             return FabricPostWriteOutcome(proposal_id=proposal_id)
 
@@ -605,15 +617,22 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
             _revalidate_capability_for_route(self._capability, connection)
             self._validate_context_and_route(connection, context, witness)
             consumers = LegacyFabricPostWriteAdapter(self._bind_dependencies(connection, context, witness))
+            namespace_boundary('split-consumer-contradiction')
             consumers._run_contradiction_surface(context)
             if self._private_i4e_enabled:
+                namespace_boundary('split-consumer-srg')
                 consumers._run_srg_collision(context)
+            namespace_boundary('split-consumer-motif')
             self._run_i4b2_motif_maintenance_and_anchors(consumers, context, emit_anchors=True)
+            namespace_boundary('split-consumer-derived')
             self._run_i4d_mood_drift(consumers, context)
             if self._private_i4e_enabled:
+                namespace_boundary('split-consumer-world')
                 self._run_private_world_and_trajectory(consumers, context)
+            namespace_boundary('split-consumer-character')
             consumers._run_character_drift(context)
             if self._private_i4e_enabled:
+                namespace_boundary('split-consumer-checkpoint')
                 self._run_private_checkpoint_snapshot(connection, context)
         return FabricPostWriteOutcome()
 
@@ -741,6 +760,7 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
             raise SubstrateInvariantViolation("private I4E world binding is not native")
         evidence: NativeTrajectoryEvidenceRuntime | None = None
         try:
+            namespace_boundary('trajectory-open')
             evidence = self._private_trajectory_runtime()
         except Exception as exc:
             self._configuration.external.owner._log.debug(
@@ -831,6 +851,7 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
             if checkpoint_context is None:
                 owner._log.debug("checkpoint skipped: KernelRuntimeContext missing for %s", self._configuration.external.agent_key)
             else:
+                namespace_boundary('checkpoint-save')
                 save_checkpoint(
                     data_dir=owner.data_dir, workspace_id=context.workspace_id,
                     agent_id=context.agent_id, step=int(context.step),

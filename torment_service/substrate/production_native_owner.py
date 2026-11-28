@@ -9,10 +9,11 @@ only within explicit, same-thread query or write contexts.
 from __future__ import annotations
 from ..diagnostic_query_timing import timed
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import threading
-from typing import Any
+from typing import Any, Iterator
 from uuid import UUID
 
 from torment_service.query_read_model import (
@@ -83,7 +84,8 @@ from .runtime_qualification import (
     qualify_runtime,
 )
 from .runtime_binding import NativeMemoryRuntimeScope, NativeRepresentationLane
-from .genesis_recovery import recover_active_native_genesis
+from .genesis_recovery import recover_active_native_genesis, _project_recovered_genesis_workspace
+from .live_session import expire_authority_on_failure
 
 
 _OWNER_PREPARED = object()
@@ -302,6 +304,7 @@ class NativeProductionResourceOwner:
         self, *, embedder: Any, workspace_id: str | None = None,
     ) -> "NativeProductionQueryContext":
         self._require_open()
+        self._require_context_phase()
         runtime = self._recover_active_runtime(workspace_id=workspace_id)
         model = NativeQualifiedQueryReadModel(
             runtime,
@@ -314,6 +317,7 @@ class NativeProductionResourceOwner:
 
     def open_write_context(self, *, workspace_id: str | None = None) -> "NativeProductionWriteContext":
         self._require_open()
+        self._require_context_phase()
         runtime = self._recover_active_runtime(workspace_id=workspace_id)
         capability = self._new_routing_capability(runtime)
         context = NativeProductionWriteContext(self, runtime, NativeFabricMemoryRouter(capability))
@@ -328,6 +332,7 @@ class NativeProductionResourceOwner:
         """Open one active-only post-write tail without taking external ownership."""
 
         self._require_open()
+        self._require_context_phase()
         workspace_id = configuration.routing_scope.runtime_scope.workspace_id
         runtime = self._recover_active_runtime(workspace_id=workspace_id)
         adapter = prepare_native_fabric_post_write_adapter(
@@ -338,23 +343,121 @@ class NativeProductionResourceOwner:
         self._contexts.add(context)
         return context
 
+    def _require_context_phase(self):
+        resource = getattr(self, '_admitted_runtime', None)
+        if resource is not None and resource.phase_enabled:
+            if resource._phase is None:
+                raise NativeProductionResourceOwnerError('native context requires an owning semantic phase')
+            resource._phase.require()
+
+    @contextmanager
+    def _query_operation(
+        self, *, embedder: Any, workspace_id: str | None = None,
+    ) -> Iterator["NativeProductionQueryContext"]:
+        """Construct and own an immediate query context during operation entry.
+
+        The factory's fresh recovery happens here, before yielding. The public
+        retained-context entry and every later-use guard remain independent.
+        No connection or authority result is retained between operations.
+        """
+        if getattr(self, '_admitted_runtime', None) is None:
+            with self.open_query_context(embedder=embedder, workspace_id=workspace_id) as context:
+                yield context
+            return
+        from .admitted_runtime import owner_operation
+        with owner_operation(self, workspace_id, kind='read'):
+            context = self.open_query_context(embedder=embedder, workspace_id=workspace_id)
+            try:
+                context._require_lifetime()
+                yield context
+            finally:
+                context.close()
+
+    @contextmanager
+    def _write_operation(
+        self, *, workspace_id: str | None = None,
+    ) -> Iterator["NativeProductionWriteContext"]:
+        """Own one freshly constructed context; routing still revalidates."""
+        if getattr(self, '_admitted_runtime', None) is None:
+            with self.open_write_context(workspace_id=workspace_id) as context:
+                yield context
+            return
+        from .admitted_runtime import owner_operation
+        with owner_operation(self, workspace_id):
+            context = self.open_write_context(workspace_id=workspace_id)
+            try:
+                context._require_lifetime()
+                yield context
+            finally:
+                context.close()
+
+    @contextmanager
+    def _post_write_operation(
+        self, *, configuration: NativePostWriteQualificationConfiguration,
+    ) -> Iterator["NativeProductionPostWriteContext"]:
+        """Own one fresh tail context; its run guard remains unchanged."""
+        if getattr(self, '_admitted_runtime', None) is None:
+            with self.open_post_write_context(configuration=configuration) as context:
+                yield context
+            return
+        from .admitted_runtime import owner_operation
+        with owner_operation(self, configuration.routing_scope.runtime_scope.workspace_id, kind='post-write'):
+            context = self.open_post_write_context(configuration=configuration)
+            try:
+                context._require_lifetime()
+                yield context
+            finally:
+                context.close()
+
     def close(self) -> None:
         """Close active request resources and discard only in-memory owners."""
-
-        if self._closed:
+        if getattr(self,'_live_session',None) is not None:
+            from .live_cleanup import LiveCleanupError
+            if threading.get_ident()!=self._live_session.thread:
+                raise NativeProductionResourceOwnerError('live owner cleanup belongs to its owner thread')
+            if getattr(self,'_live_close_complete',False):return
+            self._closed=True
+            errors=[]
+            for context in tuple(self._contexts):
+                try:context.close()
+                except BaseException as error:errors.append(('native context',error))
+            state=self._private_trajectory_evidence_process_state
+            if state is not None:
+                try:state.close_checked()
+                except BaseException as error:errors.append(('trajectory process state',error))
+                else:self._private_trajectory_evidence_process_state=None
+            self._root_workspace_views.clear()
+            self._srg_process_state=None
+            self._world_process_state=None
+            self._motif_process_order=None
+            self._live_close_complete=not self._contexts and self._private_trajectory_evidence_process_state is None
+            if errors:raise LiveCleanupError(errors,released=self._live_close_complete,session=self._live_session) from errors[0][1]
+            return
+        if getattr(self, '_standard_close_complete', False):
             return
         self._closed = True
+        errors = []
         for context in tuple(self._contexts):
-            context.close()
-        self._contexts.clear()
+            try:
+                context.close()
+            except BaseException as error:
+                errors.append(('native context', error))
+        state = self._private_trajectory_evidence_process_state
+        if state is not None:
+            try:
+                state.close_checked()
+            except BaseException as error:
+                errors.append(('trajectory process state', error))
+            else:
+                self._private_trajectory_evidence_process_state = None
         self._root_workspace_views.clear()
-        self._private_trajectory_evidence_process_state.close()
-        # No SQLite handle exists here.  Dropping these process-only owners is
-        # the established restart behavior; durable core truth remains intact.
-        self._srg_process_state = None  # type: ignore[assignment]
-        self._world_process_state = None  # type: ignore[assignment]
-        self._private_trajectory_evidence_process_state = None  # type: ignore[assignment]
-        self._motif_process_order = None  # type: ignore[assignment]
+        self._srg_process_state = None
+        self._world_process_state = None
+        self._motif_process_order = None
+        self._standard_close_complete = not self._contexts and self._private_trajectory_evidence_process_state is None
+        if errors:
+            from .live_cleanup import LiveCleanupError
+            raise LiveCleanupError(errors, released=self._standard_close_complete) from errors[0][1]
 
     def _discard_context(self, context: "_NativeProductionContext") -> None:
         self._contexts.discard(context)
@@ -373,6 +476,9 @@ class NativeProductionResourceOwner:
 
     @timed("native.owner_recovery")
     def _recover_active_runtime(self, *, workspace_id: str | None = None) -> Any:
+        resource = getattr(self, '_admitted_runtime', None)
+        if resource is not None:
+            return resource.resources(workspace_id)
         self._require_open()
         agreement = self._revalidate_authority()
         if self._genesis_completion is not None:
@@ -420,8 +526,12 @@ class NativeProductionResourceOwner:
         return runtime
 
     @timed("native.authority_revalidation")
+    @expire_authority_on_failure
     def _revalidate_authority(self) -> DeploymentResolution:
         self._require_open()
+        session = getattr(self, '_live_session', None)
+        if session is not None:
+            session.guard()
         current = _resolve_exact_agreement(
             self._authority_facts.data_root,
             self._effective_profile,
@@ -454,6 +564,14 @@ class _NativeProductionContext:
     def __init__(self, owner: NativeProductionResourceOwner) -> None:
         self._owner = owner
         self._thread_id = threading.get_ident()
+        resource = getattr(owner,'_admitted_runtime',None)
+        self._operation_token = None if resource is None else resource.require()
+        self._admitted_epoch = None if resource is None else resource.epoch
+        self._phase = None
+        if resource is not None and resource.phase_enabled:
+            if resource._phase is None:
+                raise NativeProductionResourceOwnerError('native context requires an owning semantic phase')
+            self._phase = resource._phase.require()
         self._closed = False
 
     @timed("native.context_closure")
@@ -471,12 +589,30 @@ class _NativeProductionContext:
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
         self.close()
 
-    def _require_open(self) -> None:
+    def _require_lifetime(self) -> None:
         if self._closed:
             raise NativeProductionResourceOwnerError("production native context is closed")
         if threading.get_ident() != self._thread_id:
             raise NativeProductionResourceOwnerError("production native context cannot cross threads")
         self._owner._require_open()
+        resource = getattr(self._owner,'_admitted_runtime',None)
+        if resource is not None:
+            if resource.epoch is not self._admitted_epoch:
+                raise NativeProductionResourceOwnerError('context belongs to an earlier owner epoch')
+            resource.require(token=self._operation_token)
+            if resource.phase_enabled:
+                self._phase.require()
+
+    def _authorize_use(self):
+        self._require_lifetime()
+        resource = getattr(self._owner,'_admitted_runtime',None)
+        if resource is not None and not resource.phase_enabled:
+            resource.authorize('native-context-use')
+
+    def _require_open(self) -> None:
+        self._require_lifetime()
+        if getattr(self._owner,'_admitted_runtime',None) is not None:
+            return
         if getattr(self._owner, "_genesis_completion", None) is not None:
             self._owner._revalidate_authority()
 
@@ -499,6 +635,7 @@ class _RevalidatedQueryLane:
         def checked(*args, **kwargs):
             # Recheck at invocation too: callers may retain a bound method.
             self._context._require_open()
+            self._context._authorize_use()
             return value(*args, **kwargs)
         return checked
 
@@ -526,10 +663,12 @@ class NativeProductionQueryContext(_NativeProductionContext):
 
     def domain_geometry(self, domain_id: str) -> QualifiedDomainGeometry:
         self._require_open()
+        self._authorize_use()
         return self._model.domain_geometry(domain_id)
 
     def active_motifs(self, domain_id: str, top_k: int = 8) -> list[dict[str, Any]]:
         self._require_open()
+        self._authorize_use()
         return self._model.active_motifs(domain_id, top_k=top_k)
 
     def domain_ids(self) -> tuple[str, ...]:
@@ -538,10 +677,12 @@ class NativeProductionQueryContext(_NativeProductionContext):
 
     def effective_srg_state(self, hit: QualifiedQueryHit) -> dict[str, Any] | None:
         self._require_open()
+        self._authorize_use()
         return self._model.effective_srg_state(hit)
 
     def replace_srg_state(self, hit: QualifiedQueryHit, state: dict[str, Any]) -> None:
         self._require_open()
+        self._authorize_use()
         self._model.replace_srg_state(hit, state)
 
     def _close_resources(self) -> None:
@@ -563,6 +704,7 @@ class NativeProductionWriteContext(_NativeProductionContext):
         _test_stop_after: str | None = None,
     ) -> NativeFabricRouteAttempt:
         self._require_open()
+        self._authorize_use()
         # Re-resolve immediately before routing.  Recovery also reloads the
         # descriptor and scope witnesses, so a stale owner cannot mutate using
         # a request-opened capability after an administrative change.
@@ -597,6 +739,7 @@ class NativeProductionPostWriteContext(_NativeProductionContext):
         route_witness: NativePostWriteRouteWitness | None = None,
     ) -> FabricPostWriteOutcome:
         self._require_open()
+        self._authorize_use()
         current = self._owner._recover_active_runtime(workspace_id=self._runtime.workspace_id)
         if not _same_runtime_shape(current, self._runtime):
             raise NativeProductionResourceOwnerError("production post-write context scope facts became stale")

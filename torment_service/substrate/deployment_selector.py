@@ -1214,3 +1214,12 @@ __all__ = [
     "selector_paths",
     "supersede_selector_pending_pre_p5_inert_core",
 ]
+
+from .admitted_runtime import root_maintenance as _root_maintenance
+establish_selector_era = _root_maintenance(establish_selector_era)
+initialize_selector = _root_maintenance(initialize_selector)
+begin_cutover_pending = _root_maintenance(begin_cutover_pending)
+activate_selector_native = _root_maintenance(activate_selector_native)
+abort_selector_pending = _root_maintenance(abort_selector_pending)
+supersede_selector_pending_pre_p5_inert_core = _root_maintenance(supersede_selector_pending_pre_p5_inert_core)
+abort_selector_pending_inert_core = _root_maintenance(abort_selector_pending_inert_core)

@@ -131,6 +131,21 @@ def open_existing_native_core_connection(
     path = _validate_existing_core_database_path(database_path)
     if not isinstance(busy_timeout_ms, int) or busy_timeout_ms < 0:
         raise SubstrateConfigurationError("busy_timeout_ms must be a non-negative integer")
+    from .live_session import current_session
+    session = current_session()
+    if session is not None and not session._internal:
+        from .runtime_qualification import require_live_runtime_policy
+        require_live_runtime_policy(runtime_policy)
+        if busy_timeout_ms != DEFAULT_EXISTING_CORE_BUSY_TIMEOUT_MS:
+            raise SubstrateConfigurationError('local owner cannot change connection policy')
+        borrowed = session.borrow(path, 'rw')
+        if borrowed is not None:
+            try:
+                require_current_schema(borrowed)
+            except BaseException:
+                borrowed.close()
+                raise
+            return QualifiedExistingCoreConnection(borrowed, session.qualification, path)
     qualification = qualify_runtime(policy=runtime_policy)
     try:
         connection = sqlite_connect(

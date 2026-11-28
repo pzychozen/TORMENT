@@ -1246,6 +1246,12 @@ def _data_root(value: str | Path) -> Path:
 def _open_readonly_core(path: Path) -> sqlite3.Connection:
     """Open a qualified core solely for resolver inspection, with no WAL setup."""
 
+    from .live_session import current_session
+    session = current_session()
+    if session is not None and not session._internal:
+        borrowed = session.borrow(path, 'ro')
+        if borrowed is not None:
+            return borrowed
     from .runtime_qualification import qualify_runtime
 
     qualify_runtime()
@@ -1299,3 +1305,11 @@ __all__ = [
     "record_root_disposition_execution",
     "staging_legacy_witness",
 ]
+
+from .admitted_runtime import root_maintenance as _root_maintenance
+enter_cutover_pending = _root_maintenance(enter_cutover_pending)
+activate_core = _root_maintenance(activate_core)
+abort_cutover_pending = _root_maintenance(abort_cutover_pending)
+record_root_admission_envelope = _root_maintenance(record_root_admission_envelope)
+record_root_writer_freeze_evidence = _root_maintenance(record_root_writer_freeze_evidence)
+record_root_disposition_execution = _root_maintenance(record_root_disposition_execution)

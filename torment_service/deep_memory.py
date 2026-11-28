@@ -426,16 +426,29 @@ class DeepMemoryStore:
         }
 
     def close(self) -> None:
-        """Release shard memmaps held by this store. Idempotent.
+        self._close(checked=False)
 
-        Required on Windows before the backing directory can be
-        removed (rmtree / TemporaryDirectory cleanup): numpy memmap
-        objects hold the underlying file handles open until released.
-        """
-        if self._shard_writer is not None:
-            self._shard_writer.close()
-        if self._shard_reader is not None:
-            self._shard_reader.close()
+    def close_checked(self) -> None:
+        self._close(checked=True)
+
+    def _close(self, *, checked: bool) -> None:
+        from .resource_cleanup import ResourceCloseError, close_owned
+        errors = []
+        done = self.__dict__.setdefault('_released_components', set())
+        for name in ('_shard_writer', '_shard_reader'):
+            resource = getattr(self, name, None)
+            if resource is None or (checked and name in done):
+                continue
+            try:
+                close_owned(resource, checked=checked)
+            except Exception as error:
+                errors.append((name, error))
+                if checked and getattr(error, 'resources_released', False):
+                    done.add(name)
+            else:
+                if checked: done.add(name)
+        if errors:
+            raise ResourceCloseError(errors, released=all(getattr(e, 'resources_released', False) for _, e in errors))
 
     def __enter__(self) -> "DeepMemoryStore":
         return self

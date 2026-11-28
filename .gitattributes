@@ -1,0 +1,6 @@
+# Accepted exact-byte research fixtures; retain their existing LF hash inputs.
+tests/fixtures/kernel_definitions_p4a.json text eol=lf
+tests/fixtures/kernel_offline_p4b.json text eol=lf
+tests/fixtures/model_history_boundary_k1/history_fixture.json text eol=lf
+tests/fixtures/staged_readouts_boundary_k2/readouts_fixture.json text eol=lf
+tests/fixtures/stochastic_forcing_boundary_k3/forcing_fixture.json text eol=lf

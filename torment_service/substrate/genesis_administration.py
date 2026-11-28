@@ -82,42 +82,44 @@ def root_onboarding_lock(*, data_root: str | Path, timeout_seconds: float = 1.0)
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(timeout_seconds) or not 0 <= timeout_seconds <= 60:
         raise GenesisPreparationRefused("root lock timeout must be between zero and 60 seconds")
     root = canonical_genesis_root(data_root)
-    _establish_control(root)
-    path = root / CONTROL_DIRECTORY / LOCK_NAME
-    info = checked_stat(path)
-    if info is not None and not stat.S_ISREG(info.st_mode):
-        raise GenesisPreparationRefused("root rendezvous is not a regular file")
-    deadline = time.monotonic() + timeout_seconds
-    with path.open("a+b") as handle:
-        while True:
+    from .local_policy import administrative_access
+    with administrative_access(root):
+        _establish_control(root)
+        path = root / CONTROL_DIRECTORY / LOCK_NAME
+        info = checked_stat(path)
+        if info is not None and not stat.S_ISREG(info.st_mode):
+            raise GenesisPreparationRefused("root rendezvous is not a regular file")
+        deadline = time.monotonic() + timeout_seconds
+        with path.open("a+b") as handle:
+            while True:
+                try:
+                    handle.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise GenesisPreparationRefused("root-onboarding-lock-busy") from exc
+                    time.sleep(min(0.01, max(0, deadline - time.monotonic())))
             try:
+                # Windows forbids reading another process's locked byte. Initialize
+                # only after ownership; locking one byte beyond EOF is supported.
+                handle.seek(0)
+                if not handle.read(1):
+                    handle.write(b"0")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                yield root
+            finally:
                 handle.seek(0)
                 if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
                 else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if time.monotonic() >= deadline:
-                    raise GenesisPreparationRefused("root-onboarding-lock-busy") from exc
-                time.sleep(min(0.01, max(0, deadline - time.monotonic())))
-        try:
-            # Windows forbids reading another process's locked byte. Initialize
-            # only after ownership; locking one byte beyond EOF is supported.
-            handle.seek(0)
-            if not handle.read(1):
-                handle.write(b"0")
-                handle.flush()
-                os.fsync(handle.fileno())
-            yield root
-        finally:
-            handle.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 _LOCK_TOKEN_KEY = object()

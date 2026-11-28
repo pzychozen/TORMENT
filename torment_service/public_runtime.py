@@ -5,6 +5,7 @@ module consumes that decision; it never initializes or mutates selector/core
 state, and it contains no request-controlled backend choice.
 """
 from __future__ import annotations
+from .substrate.live_cleanup import live_owner_operations, LiveCleanupError
 from .diagnostic_query_timing import timed
 
 from dataclasses import dataclass, replace
@@ -317,7 +318,7 @@ class _NativeDomainRouter:
     def rank_domains(self, vector: Any, top_k: int = 2) -> list[DomainScore]:
         incoming = np.asarray(vector, dtype=np.float32).reshape(-1)
         scores: list[DomainScore] = []
-        with self._owner.open_query_context(
+        with self._owner._query_operation(
             embedder=self._embedder, workspace_id=self._workspace_id,
         ) as query:
             for domain_id in self._domains:
@@ -538,14 +539,47 @@ class PublicTormentRuntime:
         return str(getattr(self.cognition_fabric, "requested_embed_model", "") or "")
 
     def close(self) -> None:
-        if self._closed:
+        startup = vars(self).get('_live_startup_cleanup')
+        if startup is not None:
+            return _close_failed_live_startup(self,*startup)
+        session = vars(self).get('_live_session')
+        if session is not None:
+            if threading.get_ident()!=session.thread:
+                raise NativePublicOperationRefused('live owner cleanup belongs to its owner thread')
+            if session._operation_depth or any(c._leases for c in session.connections.values()):
+                session.invalidate('public close attempted inside an active operation')
+                raise NativePublicOperationRefused('live operation must unwind before owner cleanup')
+            if vars(self).get('_live_close_complete'):
+                return
+            self._closed = True
+            flags = vars(self).setdefault('_live_cleanup_stages',set())
+            errors = []
+            components = [('native owner',self.native_owner),('fabric',self.cognition_fabric),
+                          ('reference',vars(self).get('_reference_service'))]
+            for name,component in components:
+                if name in flags:continue
+                try:
+                    if component is not None:component.close()
+                except BaseException as error:errors.append((name,error))
+                else:flags.add(name)
+            try:session.close(release_lock=False)
+            except BaseException as error:errors.append(('live resources',error))
+            if all(name in flags for name,_ in components) and session._closed:
+                try:session.release_home_lock()
+                except BaseException as error:errors.append(('home lock',error))
+            complete=(all(name in flags for name,_ in components) and session._closed
+                      and (session.home_lock is None or session.home_lock.handle is None))
+            self._live_close_complete=complete
+            root=vars(self).get('_live_cache_root')
+            if complete and root is not None:
+                with _RUNTIME_LOCK:
+                    if _RUNTIME_CACHE.get(root) is self:_RUNTIME_CACHE.pop(root)
+            if errors:
+                session.invalidate('public owner cleanup failed')
+                raise LiveCleanupError(errors,released=complete,session=session) from errors[0][1]
             return
-        self._closed = True
-        try:
-            if self.native_owner is not None:
-                self.native_owner.close()
-        finally:
-            self.cognition_fabric.close()
+        with _RUNTIME_LOCK:
+            return _close_standard_owner(self)
 
     def preflight_spine_operation(
         self,
@@ -555,8 +589,12 @@ class PublicTormentRuntime:
         path: str | None = None,
     ) -> None:
         """Legacy has no new preflight; subclasses constrain native routes."""
+        if self._closed:
+            raise PublicRuntimeStartupRefused('runtime is closed or cleanup is pending')
 
     def __getattr__(self, name: str) -> Any:
+        if vars(self).get('_closed'):
+            raise PublicRuntimeStartupRefused('runtime is closed or cleanup is pending')
         if self.native_mode:
             classification = (
                 "classified legacy compatibility surface"
@@ -566,9 +604,19 @@ class PublicTormentRuntime:
             raise NativePublicOperationRefused(
                 f"native public runtime refuses {classification}: {name}"
             )
-        return getattr(self.cognition_fabric, name)
+        value = getattr(self.cognition_fabric, name)
+        if callable(value):
+            from functools import wraps
+            @wraps(value)
+            def delegated(*args, **kwargs):
+                if self._closed:
+                    raise PublicRuntimeStartupRefused('runtime is closed or cleanup is pending')
+                return value(*args, **kwargs)
+            return delegated
+        return value
 
 
+@live_owner_operations
 class NativePublicTormentRuntime(PublicTormentRuntime):
     """NATIVE_AGREEMENT runtime using R2 ingest and B5-A3 query contexts."""
 
@@ -610,6 +658,8 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
         idempotency_key: str | None = None,
         path: str | None = None,
     ) -> None:
+        if vars(self).get('_live_session') is not None and operation not in {'ingest', 'query_memory'}:
+            raise NativePublicOperationRefused('fast-solo supports private ingest and query_memory; use standard for other routes')
         if operation not in self._SUPPORTED_SPINE_OPERATIONS:
             raise NativePublicOperationRefused(
                 f"native public operation '{operation}' is refused before effect"
@@ -638,6 +688,8 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
         key = kwargs.pop("public_mutation_key", None)
         self.preflight_spine_operation("ingest", idempotency_key=key, path="fast")
         scope = kwargs.pop("scope", "private")
+        if vars(self).get('_live_session') is not None and scope != 'private':
+            raise NativePublicOperationRefused('fast-solo supports private writes; use standard for shared writes')
         domain_id = kwargs.pop("domain_id", None)
         if scope == "private":
             admitted_domain = self._private_motif_domain(workspace_id, agent_id)
@@ -722,7 +774,7 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
         identity = self._prepare_native_agent(workspace_id, agent_id)
         view = self._workspace_view(workspace_id)
         try:
-            with self.native_owner.open_query_context(  # type: ignore[union-attr]
+            with self.native_owner._query_operation(  # type: ignore[union-attr]
                 embedder=self.cognition_fabric.kernel.embedder,
                 workspace_id=workspace_id,
             ) as read_model:
@@ -751,6 +803,10 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
     @timed("native.agent_preparation")
     def _prepare_native_agent(self, workspace_id: str, agent_id: str) -> Any:
         runtime = self._active_runtime(workspace_id)
+        resource = getattr(self.native_owner, '_admitted_runtime', None)
+        if resource is not None:
+            resource.require(workspace_id, agent_id)
+            resource.authorize('identity-before-load')
         try:
             scope = runtime.lookup_private(agent_id).fabric_routing_scope
         except Exception as exc:
@@ -1064,7 +1120,7 @@ def configure_public_runtime(data_root: str | Path, configuration: PublicRuntime
         _RUNTIME_CONFIGURATION[root] = configuration
 
 
-def create_public_runtime(
+def _create_public_runtime_standard(
     data_root: str | Path,
     configuration: PublicRuntimeConfiguration | None = None,
 ) -> PublicTormentRuntime:
@@ -1081,63 +1137,66 @@ def create_public_runtime(
             return cached
         profile = configured.effective_profile if configured is not None else _legacy_compatibility_profile()
         resolution = resolve_deployment_agreement(data_root=root, effective_profile=profile)
-        if resolution.mode is DeploymentResolutionMode.LEGACY_PUBLIC:
-            runtime = PublicTormentRuntime(
-                mode=PublicRuntimeMode.LEGACY,
-                cognition_fabric=TormentFabric(data_dir=str(root)),
-            )
-        elif resolution.mode is DeploymentResolutionMode.NATIVE_AGREEMENT:
-            if configured is None:
-                raise PublicRuntimeStartupRefused("native public startup requires a host-qualified profile")
-            state = resolution.selector_state
-            root_native = (
-                state is not None
-                and state.core_relative_path is not None
-                and isinstance(
-                    inspect_contained_core_deployment(
-                        data_root=root, core_relative_path=state.core_relative_path,
-                    ).activation_completion_witness,
-                    (RootAdmissionCompletionWitness, NativeGenesisCompletionWitness),
-                )
-            )
-            if root_native:
-                # Root-v2 and fresh Genesis have no host descriptor dependency. Recover the
-                # single native owner from selected-core evidence before
-                # constructing any ordinary Fabric compatibility surface.
-                owner = NativeProductionResourceOwner.from_native_agreement(
-                    data_root=root,
-                    effective_profile=configured.effective_profile,
-                    agreement=resolution,
-                    admission_descriptor_path=configured.admission_descriptor_path,
-                    character_store=None,
-                )
-                fabric: TormentFabric | None = None
-                try:
-                    fabric = TormentFabric(data_dir=str(root))
-                    runtime = NativePublicTormentRuntime(cognition_fabric=fabric, native_owner=owner)
-                except Exception:
-                    if fabric is not None:
-                        fabric.close()
-                    owner.close()
-                    raise
-            else:
+        owner = fabric = None
+        try:
+            if resolution.mode is DeploymentResolutionMode.LEGACY_PUBLIC:
                 fabric = TormentFabric(data_dir=str(root))
-                try:
+                fabric._coordination_cleanup_required = True
+                runtime = PublicTormentRuntime(mode=PublicRuntimeMode.LEGACY, cognition_fabric=fabric)
+            elif resolution.mode is DeploymentResolutionMode.NATIVE_AGREEMENT:
+                if configured is None:
+                    raise PublicRuntimeStartupRefused("native public startup requires a host-qualified profile")
+                state = resolution.selector_state
+                root_native = (
+                    state is not None
+                    and state.core_relative_path is not None
+                    and isinstance(
+                        inspect_contained_core_deployment(
+                            data_root=root, core_relative_path=state.core_relative_path,
+                        ).activation_completion_witness,
+                        (RootAdmissionCompletionWitness, NativeGenesisCompletionWitness),
+                    )
+                )
+                if root_native:
+                    # Root-v2 and fresh Genesis have no host descriptor dependency. Recover the
+                    # single native owner from selected-core evidence before
+                    # constructing any ordinary Fabric compatibility surface.
                     owner = NativeProductionResourceOwner.from_native_agreement(
                         data_root=root,
                         effective_profile=configured.effective_profile,
                         agreement=resolution,
                         admission_descriptor_path=configured.admission_descriptor_path,
-                        character_store=fabric.character_store,
+                        character_store=None,
                     )
-                    runtime = NativePublicTormentRuntime(cognition_fabric=fabric, native_owner=owner)
-                except Exception:
-                    fabric.close()
-                    raise
-        else:
-            raise PublicRuntimeStartupRefused(
-                f"public startup refused by durable deployment authority: {resolution.reason}"
-            )
+                    fabric: TormentFabric | None = None
+                    try:
+                        fabric = TormentFabric(data_dir=str(root))
+                        fabric._coordination_cleanup_required = True
+                        runtime = NativePublicTormentRuntime(cognition_fabric=fabric, native_owner=owner)
+                    except BaseException:
+                        raise
+                else:
+                    fabric = TormentFabric(data_dir=str(root))
+                    fabric._coordination_cleanup_required = True
+                    try:
+                        owner = NativeProductionResourceOwner.from_native_agreement(
+                            data_root=root,
+                            effective_profile=configured.effective_profile,
+                            agreement=resolution,
+                            admission_descriptor_path=configured.admission_descriptor_path,
+                            character_store=fabric.character_store,
+                        )
+                        runtime = NativePublicTormentRuntime(cognition_fabric=fabric, native_owner=owner)
+                    except BaseException:
+                        raise
+            else:
+                raise PublicRuntimeStartupRefused(
+                    f"public startup refused by durable deployment authority: {resolution.reason}"
+                )
+        except BaseException as construction_error:
+            from .substrate.local_runtime import retain_partial_construction
+            retain_partial_construction(root, owner, fabric)
+            raise
         _RUNTIME_CACHE[root] = runtime
         return runtime
 
@@ -1146,9 +1205,36 @@ def close_public_runtime(data_root: str | Path) -> None:
     """Close and forget the one process/runtime owner for a canonical root."""
     root = Path(data_root).expanduser().resolve()
     with _RUNTIME_LOCK:
-        runtime = _RUNTIME_CACHE.pop(root, None)
+        runtime = _RUNTIME_CACHE.get(root)
+    errors = []
     if runtime is not None:
-        runtime.close()
+        try:
+            runtime.close()
+        except BaseException as error:
+            errors.append(('public runtime', error))
+        else:
+            with _RUNTIME_LOCK:
+                if _RUNTIME_CACHE.get(root) is runtime: _RUNTIME_CACHE.pop(root)
+    from .substrate.local_runtime import retry_partial_construction
+    try:
+        retry_partial_construction(root)
+    except BaseException as error:
+        errors.append(('partial construction', error))
+    if os.name == 'nt':
+        from .substrate.home_ownership import retry_home_lock_cleanup
+        try:
+            retry_home_lock_cleanup(root)
+        except BaseException as error:
+            errors.append(('retained home leases', error))
+    if errors:
+        # Preserve a single owner's actual release result (including a terminal
+        # audit failure after confirmed release), rather than invent uncertainty.
+        if len(errors) == 1:
+            raise errors[0][1]
+        raise LiveCleanupError(errors, released=all(
+            getattr(error, 'resources_released', False) for _, error in errors
+        )) from errors[0][1]
+
 
 
 def reset_public_runtime_for_test(data_root: str | Path) -> None:
@@ -1265,3 +1351,73 @@ __all__ = [
     "load_public_runtime_configuration_from_host_environment",
     "reset_public_runtime_for_test",
 ]
+
+
+def _close_failed_live_startup(runtime, root, lock, owner_thread):
+    """No session was created: quarantine partial facade cleanup as well."""
+    if threading.get_ident()!=owner_thread:
+        raise PublicRuntimeStartupRefused('startup cleanup belongs to its owner thread')
+    runtime._closed=True
+    flags=vars(runtime).setdefault('_startup_cleanup_stages',set())
+    errors=[]
+    components=[('native owner',runtime.native_owner),('fabric',runtime.cognition_fabric),
+                ('reference',vars(runtime).get('_reference_service'))]
+    for name,component in components:
+        if name in flags:continue
+        try:
+            if component is not None:component.close()
+        except BaseException as error:errors.append((name,error))
+        else:flags.add(name)
+    if all(name in flags for name,_ in components):
+        try:
+            lock.allow_owner_release()
+            lock.close()
+        except BaseException as error:errors.append(('home lock',error))
+    complete=all(name in flags for name,_ in components) and lock.handle is None
+    if complete:
+        with _RUNTIME_LOCK:
+            if _RUNTIME_CACHE.get(root) is runtime:_RUNTIME_CACHE.pop(root)
+    if errors:raise LiveCleanupError(errors,released=complete) from errors[0][1]
+
+
+def create_public_runtime(data_root: str | Path, configuration: PublicRuntimeConfiguration | None = None) -> PublicTormentRuntime:
+    from .substrate.local_runtime import create_local_or_standard
+    return create_local_or_standard(data_root, configuration)
+
+
+def _close_standard_owner(runtime):
+    """All component closes must succeed before the shared lease is released."""
+    if vars(runtime).get('_standard_close_complete'):
+        return
+    runtime._closed = True
+    flags = vars(runtime).setdefault('_standard_cleanup_stages', set())
+    errors = []
+    components = [('native owner', runtime.native_owner), ('fabric', runtime.cognition_fabric),
+                  ('reference', vars(runtime).get('_reference_service'))]
+    for name, component in components:
+        if name in flags:
+            continue
+        try:
+            if component is not None:
+                component.close()
+        except BaseException as error:
+            errors.append((name, error))
+        else:
+            flags.add(name)
+    lock = vars(runtime).get('_live_home_lock')
+    if all(name in flags for name, _ in components):
+        try:
+            if lock is not None:
+                lock.allow_owner_release()
+                lock.close()
+        except BaseException as error:
+            errors.append(('home lock', error))
+    complete = all(name in flags for name, _ in components) and (lock is None or lock.handle is None)
+    runtime._standard_close_complete = complete
+    root = vars(runtime).get('_live_cache_root')
+    if complete and root is not None:
+        with _RUNTIME_LOCK:
+            if _RUNTIME_CACHE.get(root) is runtime:
+                _RUNTIME_CACHE.pop(root)
+    if errors:
+        raise LiveCleanupError(errors, released=complete) from errors[0][1]

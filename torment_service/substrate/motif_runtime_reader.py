@@ -114,6 +114,8 @@ class NativeMotifRuntimeReader:
         open_schema(connection, writable=False)
         self._connection = connection
         self._representations = _ReadOnlyRepresentationPayloadReader(connection)
+        # Immutable decoded values only; every access still reads the current row.
+        self._decoded_motif_states: dict[UUID, tuple[bytes, str, Any]] = {}
         self._compat_embeddings = NativeCompatEmbeddingReader(
             connection, payload_reader=self._representations
         )
@@ -987,12 +989,19 @@ class NativeMotifRuntimeReader:
             raise SubstrateInvariantViolation("object is not a native derived motif")
         if row[6] != "JSON" or row[7] is None:
             raise SubstrateInvariantViolation("native motif current state is not JSON")
+        decoded = self._decoded_motif_states.get(motif_object_id)
+        if decoded is None or decoded[:2] != (row[5], row[7]):
+            self._decoded_motif_states.pop(motif_object_id, None)
+            state = _state_from_payload(UUID(bytes=row[5]), row[7])
+            self._decoded_motif_states[motif_object_id] = (row[5], row[7], state)
+        else:
+            state = decoded[2]
         return NativeMotifView(
             UUID(bytes=row[0]),
             UUID(bytes=row[3]),
             row[4],
             UUID(bytes=row[1]),
-            _state_from_payload(UUID(bytes=row[5]), row[7]),
+            state,
         )
 
     def project_coherence_field_rows(

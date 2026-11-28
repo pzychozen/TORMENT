@@ -209,12 +209,22 @@ class IndexManager:
         return self._conn is not None
 
     def close(self) -> None:
+        self._close(checked=False)
+
+    def close_checked(self) -> None:
+        self._close(checked=True)
+
+    def _close(self, *, checked: bool) -> None:
         if self._conn:
             try:
                 self._conn.close()
             except Exception as e:
                 logger.debug("SQLite close ignored: %s", e)
-            self._conn = None
+                if checked:
+                    from .resource_cleanup import ResourceCloseError
+                    raise ResourceCloseError([('SQLite connection', e)], released=False) from e
+            else:
+                self._conn = None
 
     # ------------------------------------------------------------------
     # Safe execute wrapper — all writes go through here

@@ -580,6 +580,9 @@ def _before_v1_1_to_v1_2_metadata_write(connection: sqlite3.Connection) -> None:
 def _require_qualified_connection(connection: sqlite3.Connection) -> None:
     if not isinstance(connection, sqlite3.Connection):
         raise SubstrateConfigurationError("a qualified sqlite connection is required")
+    from .admitted_runtime import admitted_schema
+    if admitted_schema(connection) is not None:
+        return
     if connection.in_transaction:
         raise SubstrateConfigurationError("schema gate must run before a transaction begins")
     qualify_runtime()
@@ -597,6 +600,10 @@ def _validate_schema(
     *,
     _integrity_context: RootRecoveryIntegrityContext | None = None,
 ) -> SchemaMetadata:
+    from .admitted_runtime import admitted_schema
+    admitted = admitted_schema(connection)
+    if admitted is not None:
+        return admitted
     tables = _user_tables(connection)
     if "core_metadata" not in tables:
         raise SubstrateSchemaCompatibilityError("native schema is incomplete or unknown")
@@ -857,3 +864,24 @@ def _normalize_schema_sql(value: str | None) -> str:
 def _execute_statements(connection: sqlite3.Connection, script: str) -> None:
     for statement in _statements(script):
         connection.execute(statement)
+
+# Poison a live owner on any caught schema failure; standard behavior is unchanged.
+from functools import wraps as _wraps
+def _live_schema_boundary(function):
+    @_wraps(function)
+    def checked(connection, *args, **kwargs):
+        from .live_session import current_session
+        session = current_session()
+        try:
+            return function(connection, *args, **kwargs)
+        except BaseException:
+            if session is not None and not session._internal:
+                session.invalidate('schema qualification failed')
+            raise
+    return checked
+open_schema = _live_schema_boundary(open_schema)
+validate_schema = _live_schema_boundary(validate_schema)
+require_current_schema = _live_schema_boundary(require_current_schema)
+from .local_policy import connection_maintenance as _connection_maintenance
+upgrade_schema_v1_to_v1_1 = _connection_maintenance(upgrade_schema_v1_to_v1_1)
+upgrade_schema_v1_1_to_v1_2 = _connection_maintenance(upgrade_schema_v1_1_to_v1_2)
