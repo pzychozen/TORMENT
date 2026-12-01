@@ -963,7 +963,6 @@ def test_anthropic_multiple_text_blocks_concatenate_exactly_in_order():
         ([types.SimpleNamespace(type="thinking", thinking="hidden only")], "end_turn"),
         ([types.SimpleNamespace(type="text", text="")], "end_turn"),
         ([types.SimpleNamespace(type="text", text="   \n\t")], "end_turn"),
-        ([types.SimpleNamespace(type="text", text="partial")], "max_tokens"),
         ([types.SimpleNamespace(type="text", text="no")], "refusal"),
         ([types.SimpleNamespace(type="text", text="tool")], "tool_use"),
         ([types.SimpleNamespace(type="text", text="pause")], "pause_turn"),
@@ -971,7 +970,7 @@ def test_anthropic_multiple_text_blocks_concatenate_exactly_in_order():
         ([types.SimpleNamespace(type="text", text="mystery")], "unexpected_reason"),
     ],
 )
-def test_anthropic_sdk_incomplete_responses_fail_closed(content, stop_reason):
+def test_anthropic_sdk_unusable_or_unsupported_responses_fail_closed(content, stop_reason):
     sdk = FakeAnthropicSdk(_anthropic_response(content, stop_reason=stop_reason))
     provider = luc.AnthropicProvider("secret", "claude-test", sdk_client=sdk)
 
@@ -1037,13 +1036,12 @@ def test_sonnet_5_raw_http_request_disables_thinking_without_sampling_params():
     [
         _chat_payload(content="", finish_reason="stop"),
         _chat_payload(content="   ", finish_reason="stop"),
-        _chat_payload(content="truncated", finish_reason="length"),
         _chat_payload(content="tool", finish_reason="tool_calls", tool_calls=[{"id": "x"}]),
         {"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 0}},
         {"choices": [{"finish_reason": "stop", "message": {}}], "usage": {"prompt_tokens": 1, "completion_tokens": 0}},
     ],
 )
-def test_chat_completions_incomplete_responses_fail_closed(payload):
+def test_chat_completions_unusable_or_unsupported_responses_fail_closed(payload):
     http = FakeHttpPost(payload)
     provider = luc.ChatCompletionsProvider(
         name="openrouter",
@@ -1081,6 +1079,33 @@ def test_chat_completions_success_captures_finish_reason_and_tokens():
     assert result.input_tokens == 8
     assert result.output_tokens == 5
     assert result.thinking_tokens == 2
+
+
+@pytest.mark.parametrize('route',['anthropic-sdk','anthropic-http','openai-compatible'])
+@pytest.mark.parametrize('stored',[True,False])
+def test_usable_output_limit_text_uses_ordinary_lived_use_ingest(route,stored):
+    text='The actual unfinished answer, and'
+    if route=='anthropic-sdk':
+        transport=FakeAnthropicSdk(_anthropic_response([types.SimpleNamespace(type='text',text=text)],stop_reason='max_tokens'))
+        provider=luc.AnthropicProvider('secret','claude-test',sdk_client=transport)
+        calls=transport.messages.calls;reason='max_tokens'
+    elif route=='anthropic-http':
+        transport=FakeHttpPost(_anthropic_http_payload([dict(type='text',text=text)],stop_reason='max_tokens'))
+        provider=luc.AnthropicProvider('secret','claude-test',prefer_sdk=False,http_post=transport)
+        calls=transport.calls;reason='max_tokens'
+    else:
+        transport=FakeHttpPost(_chat_payload(content=text,finish_reason='length'))
+        provider=luc.ChatCompletionsProvider(name='openai',base_url='https://unused.invalid/v1',model='fixture',api_key='secret',http_post=transport)
+        calls=transport.calls;reason='length'
+    backend=FakeTorment(ingest_response=_ingest_response(stored=stored,eid=101 if stored else None))
+    session,backend,provider=_preflighted(torment=backend,provider=provider)
+    outcome=session.run_turn('The original user message.')
+    assert outcome.assistant_text==text and outcome.provider_response.stop_reason==reason
+    assert outcome.ingest_call_count==1 and len(calls)==1
+    assert backend.ingest_payloads[-1]['text']==outcome.ingest_summary
+    assert text in outcome.ingest_summary and 'The original user message.' in outcome.ingest_summary
+    assert 'output limit' not in outcome.ingest_summary
+    assert outcome.ingest_result['stored'] is stored
 
 
 def test_local_qwen_provider_factory_success_and_env_capture_allowlist():

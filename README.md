@@ -160,6 +160,7 @@ Start here:
 - **Quick start** — `docs/QUICKSTART.md`
 - **General guide** — `docs/GUIDE.md`
 - **Claude Desktop / MCP setup** — `docs/MCP_README.md`
+- **Reply limits and memory admission** — `docs/REPLY_LIMITS_AND_MEMORY.md`
 - **Smoke test** — `docs/MCP_SMOKE_TEST.md`
 - **Zero-code setup helper** — `start/torment_character_creator.html`
 

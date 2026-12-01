@@ -2646,7 +2646,8 @@ function generateSolo() {
       '                system=system_prompt,\n' +
       '                messages=conversation,\n' +
       '            )\n' +
-      '            reply = resp.content[0].text';
+      '            reply = resp.content[0].text\n' +
+      '            reply_stop_reason = getattr(resp, "stop_reason", None)';
   } else if (selectedModel === 'openai') {
     pyImport = 'from openai import OpenAI';
     pyClient =
@@ -2655,7 +2656,8 @@ function generateSolo() {
       '                model=os.environ.get("OPENAI_MODEL", ' + JSON.stringify(llmModel) + '),\n' +
       '                messages=[{"role": "system", "content": system_prompt}] + conversation,\n' +
       '            )\n' +
-      '            reply = resp.choices[0].message.content';
+      '            reply = resp.choices[0].message.content\n' +
+      '            reply_stop_reason = getattr(resp.choices[0], "finish_reason", None)';
   } else if (selectedModel === 'ollama') {
     pyImport = 'from openai import OpenAI  # ollama is OpenAI-compatible';
     pyClient =
@@ -2668,7 +2670,8 @@ function generateSolo() {
       '                messages=[{"role": "system", "content": system_prompt}] + conversation,\n' +
       '                temperature=0.85,\n' +
       '            )\n' +
-      '            reply = resp.choices[0].message.content';
+      '            reply = resp.choices[0].message.content\n' +
+      '            reply_stop_reason = getattr(resp.choices[0], "finish_reason", None)';
   } else {
     pyImport = 'from openai import OpenAI  # most APIs are OpenAI-compatible';
     pyClient =
@@ -2677,7 +2680,8 @@ function generateSolo() {
       '                model=os.environ.get("LLM_MODEL", ' + JSON.stringify(llmModel) + '),\n' +
       '                messages=[{"role": "system", "content": system_prompt}] + conversation,\n' +
       '            )\n' +
-      '            reply = resp.choices[0].message.content';
+      '            reply = resp.choices[0].message.content\n' +
+      '            reply_stop_reason = getattr(resp.choices[0], "finish_reason", None)';
   }
 
   document.getElementById('out-loop-python').textContent =
@@ -2900,6 +2904,8 @@ function generateSolo() {
     '            continue\n\n' +
     '        conversation.append({"role": "assistant", "content": reply})\n' +
     '        print(f"\\n{CHARACTER_NAME} > {reply}\\n")\n\n' +
+    '        if reply and reply.strip() and reply_stop_reason in ("max_tokens", "length"):\n' +
+    '            print("Reply reached the output limit. The exchange still goes through ordinary memory admission.")\n\n' +
     '        step += 1\n' +
     '        pending_write = {"summary": build_summary(user_input, reply), "step": step,\n' +
     '                         "idempotency_key": uuid.uuid4().hex}\n' +
@@ -3160,6 +3166,13 @@ class HttpTransport:
         return value
 
 
+def provider_text(text, stop_reason):
+    # Passive client status only; keep the actual returned speech unchanged.
+    if isinstance(text, str) and text.strip() and stop_reason in ("max_tokens", "length"):
+        print("Reply reached the output limit. The exchange still goes through ordinary memory admission.")
+    return text
+
+
 def call_provider(agent, system, messages):
     # Selected model/URL are explicit. Unrelated provider environment values
     # cannot change them. Provider credentials remain in the client terminal.
@@ -3168,7 +3181,7 @@ def call_provider(agent, system, messages):
         import anthropic
         client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"), base_url="https://api.anthropic.com")
         result = client.messages.create(model=CONFIG["model"], max_tokens=1024, system=system, messages=messages)
-        return "\n".join(block.text for block in result.content if getattr(block, "type", "text") == "text")
+        return provider_text("\n".join(block.text for block in result.content if getattr(block, "type", "text") == "text"), getattr(result, "stop_reason", None))
     from openai import OpenAI
     if choice == "openai":
         client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"), base_url="https://api.openai.com/v1")
@@ -3178,7 +3191,7 @@ def call_provider(agent, system, messages):
     else:
         client = OpenAI(api_key=os.environ.get("LLM_API_KEY", "none"), base_url=CONFIG["host"])
     result = client.chat.completions.create(model=CONFIG["model"], messages=[{"role":"system", "content":system}] + messages)
-    return result.choices[0].message.content
+    return provider_text(result.choices[0].message.content, getattr(result.choices[0], "finish_reason", None))
 
 
 def system_prompt(agent, query):

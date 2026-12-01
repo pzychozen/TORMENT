@@ -738,7 +738,7 @@ class TormentHttpClient:
 
 class AnthropicProvider:
     name = "anthropic"
-    ACCEPTED_STOP_REASONS = ("end_turn", "stop_sequence")
+    ACCEPTED_STOP_REASONS = ("end_turn", "stop_sequence", "max_tokens")
 
     def __init__(
         self,
@@ -856,7 +856,7 @@ class AnthropicProvider:
 
 
 class ChatCompletionsProvider:
-    ACCEPTED_STOP_REASONS = ("stop",)
+    ACCEPTED_STOP_REASONS = ("stop", "length")
 
     def __init__(
         self,
@@ -2770,6 +2770,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 continue
             if outcome.assistant_text is not None:
                 print(f"\n{character.character_name} > {outcome.assistant_text}\n")
+                if outcome.provider_response.stop_reason in ("max_tokens", "length"):
+                    print("Reply reached the output limit.")
+                    print("Memory outcome: " + str(classify_ingest_outcome(outcome.ingest_result, outcome.failure_stage)))
             if outcome.failure_stage == "ingest":
                 print("[ingest failed after provider response; no automatic retry]")
     except KeyboardInterrupt:
