@@ -52,6 +52,7 @@ class HomeLock:
         if os.name != 'nt':
             raise HomeOwnershipError('home coordination requires Windows')
         self.root = Path(root).expanduser().resolve()
+        self.exclusive = bool(exclusive)
         with _FAILED_LOCKS_LOCK:
             if self.root in _FAILED_LOCKS:
                 raise HomeOwnershipError('home coordination cleanup pending; explicitly retry close')

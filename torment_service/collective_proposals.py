@@ -35,6 +35,8 @@ import numpy as np
 
 from .embedding_store import _canonical_storage_root, _child_path
 from .pathing import safe_slug
+from .collective_publication import collective_publication_scope, publish_row, read_rows
+from copy import copy, deepcopy
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +107,7 @@ class ConvergencePersistenceTracker:
 
         # domain -> last proposal timestamp
         self._domain_last_proposed: Dict[str, int] = {}
+        self._native_live_records = {}  # unpublished original tracker effects, process-local
 
         self._load()
 
@@ -117,6 +120,11 @@ class ConvergencePersistenceTracker:
 
     def _load(self) -> None:
         """Warm caches from disk."""
+        backend = self._sql_backend()
+        if backend is not None:
+            # Durable tracker facts are queried by their original keys/windows.
+            # These dictionaries retain only prospective or unpublished live facts.
+            return
         if not os.path.exists(self._log_path):
             return
         try:
@@ -165,10 +173,50 @@ class ConvergencePersistenceTracker:
             "motifs": motifs,
             "ts": ts,
         }
+        self._append_record(record)
+
+    def _append_record(self, record):
+        with collective_publication_scope(self._base), self._lock:
+            self._apply_record(record)
+            backend = self._sql_backend()
+            if backend is not None:
+                backend.append('TRACKING', record)
+                self._patterns = {}; self._proposed_events = set(); self._domain_last_proposed = {}
+                for pending in self._native_live_records.values():self._apply_record(pending)
+                return
+            publish_row(self._guard(self._log_path), record, guard=lambda:self._guard(self._log_path))
+
+    def _sql_backend(self):
+        from pathlib import Path
+        from .substrate.collective_sql import discover
+        return discover(Path(self._base).parents[2], Path(self._base).parent.name)
+
+    def _apply_record(self, record):
+        if record['type'] == 'pattern':
+            self._patterns.setdefault(record['pattern_key'], []).append((record['event_id'], record['ts']))
+        else:
+            self._proposed_events.add(record['event_id'])
+            self._domain_last_proposed[record['domain_id']] = record['ts']
+
+    def refresh(self):
+        # Tracking facts are durable; unlike comparison vectors, they can warm.
         with self._lock:
-            self._patterns.setdefault(key, []).append((event_id, ts))
-            with open(self._guard(self._log_path), "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, separators=(",", ":")) + "\n")
+            self._patterns = {}
+            self._proposed_events = set()
+            self._domain_last_proposed = {}
+            self._load()
+            for record in self._native_live_records.values():
+                self._apply_record(record)
+
+    def apply_native_record(self, token, record):
+        key = (token, record['type'])
+        if key not in self._native_live_records:
+            self._apply_record(record)
+            self._native_live_records[key] = deepcopy(record)
+
+    def finish_native_record(self, token, record, published):
+        if published:
+            self._native_live_records.pop((token, record['type']), None)
 
     def count_recent(
         self, domain_id: str, motifs: List[str], window: int,
@@ -177,15 +225,29 @@ class ConvergencePersistenceTracker:
         key = _pattern_key(domain_id, motifs)
         cutoff = int(time.time()) - window
         entries = self._patterns.get(key, [])
-        return sum(1 for _, ts in entries if ts >= cutoff)
+        count = sum(1 for _, ts in entries if ts >= cutoff)
+        backend = self._sql_backend()
+        if backend is not None:
+            with backend.opened() as c:
+                count += c.execute("SELECT COUNT(*) FROM hc_tracking WHERE workspace=? AND published=1 AND kind='pattern' AND pattern_key=? AND ts>=?",(backend.workspace,key,cutoff)).fetchone()[0]
+        return count
 
     def is_event_proposed(self, event_id: str) -> bool:
         """Check if this specific event already generated a proposal."""
-        return event_id in self._proposed_events
+        if event_id in self._proposed_events:return True
+        backend = self._sql_backend()
+        if backend is not None:
+            with backend.opened() as c:
+                return c.execute("SELECT 1 FROM hc_tracking WHERE workspace=? AND published=1 AND kind='proposed' AND event_id=? LIMIT 1",(backend.workspace,event_id)).fetchone() is not None
+        return False
 
     def is_domain_on_cooldown(self, domain_id: str, cooldown: int) -> bool:
         """Check if the domain has had a recent collective proposal."""
         last_ts = self._domain_last_proposed.get(domain_id, 0)
+        backend = self._sql_backend()
+        if backend is not None:
+            with backend.opened() as c:
+                last_ts=max(last_ts,c.execute("SELECT COALESCE(MAX(ts),0) FROM hc_tracking WHERE workspace=? AND published=1 AND kind='proposed' AND domain_id=?",(backend.workspace,domain_id)).fetchone()[0])
         return (int(time.time()) - last_ts) < cooldown
 
     def record_proposed(self, event_id: str, domain_id: str) -> None:
@@ -197,11 +259,7 @@ class ConvergencePersistenceTracker:
             "domain_id": domain_id,
             "ts": ts,
         }
-        with self._lock:
-            self._proposed_events.add(event_id)
-            self._domain_last_proposed[domain_id] = ts
-            with open(self._guard(self._log_path), "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, separators=(",", ":")) + "\n")
+        self._append_record(record)
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +338,42 @@ class CollectiveProposalBridge:
         Returns:
             ProposalDraftResult with outcome details.
         """
+        with collective_publication_scope(self.tracker._base):
+            return self._decide_proposal(event, proposal_registry, embedding)
+
+    def plan_proposal(self, event, proposal_registry=None, embedding=None):
+        self.tracker.refresh()
+        view = copy(self)
+        tracker = copy(self.tracker)
+        tracker._patterns = deepcopy(self.tracker._patterns)
+        tracker._proposed_events = set(self.tracker._proposed_events)
+        tracker._domain_last_proposed = dict(self.tracker._domain_last_proposed)
+        records = []
+        def append(record):
+            tracker._apply_record(record)
+            records.append(deepcopy(record))
+        tracker._append_record = append
+        view.tracker = tracker
+        prepared = []
+        class PlanningRegistry:
+            def list_pending(self, **kwargs):
+                return proposal_registry.list_pending(**kwargs)
+            def submit(self, **kwargs):
+                proposal = proposal_registry.prepare(**kwargs)
+                prepared.append(proposal)
+                return proposal
+        failure = None
+        try:
+            result = view._decide_proposal(event,
+                None if proposal_registry is None else PlanningRegistry(), embedding)
+        except Exception as exc:
+            # Preserve the original outer bridge's fail-soft boundary and any
+            # earlier planned pattern record; no external effects occurred.
+            result = None
+            failure = dict(type=type(exc).__name__, message=str(exc))
+        return result, records, (prepared[0] if prepared else None), failure
+
+    def _decide_proposal(self, event, proposal_registry=None, embedding=None):
         event_id = event.get("event_id", "")
         domain_id = event.get("domain_id", "")
         confidence = float(event.get("confidence", 0.0))

@@ -140,7 +140,7 @@ def verify_receipt_sources(
     registry: ProposalRegistry,
 ) -> tuple[ShareProposal, ...]:
     """Return current proposal records only when their immutable facts match."""
-    latest = registry.apply_events()
+    latest = registry.get_many(receipt.source_proposal_ids)
     proposals: list[ShareProposal] = []
     for proposal_id in receipt.source_proposal_ids:
         proposal = latest.get(proposal_id)

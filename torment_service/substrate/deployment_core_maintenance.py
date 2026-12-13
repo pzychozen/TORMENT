@@ -9,6 +9,7 @@ from __future__ import annotations
 from ..diagnostic_query_timing import timed, sqlite_connect
 
 from dataclasses import dataclass
+from itertools import groupby
 import json
 from pathlib import Path
 import sqlite3
@@ -790,11 +791,11 @@ def _inspect_connection(connection: sqlite3.Connection) -> CoreDeploymentInspect
 def _core_events(connection: sqlite3.Connection, core_id: UUID) -> list[dict[str, Any]]:
     rows = connection.execute(
         "SELECT maintenance_id,completed_at_ns,detail_json FROM maintenance_events "
-        "WHERE maintenance_kind='CUTOVER' ORDER BY completed_at_ns,maintenance_id"
+        "WHERE maintenance_kind='CUTOVER' ORDER BY completed_at_ns"
     ).fetchall()
-    events: list[dict[str, Any]] = []
+    events: list[tuple[int, dict[str, Any]]] = []
     seen_keys: set[str] = set()
-    for maintenance_id_raw, _completed_at_ns, detail_raw in rows:
+    for maintenance_id_raw, completed_at_ns, detail_raw in rows:
         try:
             detail = json.loads(detail_raw)
         except (TypeError, json.JSONDecodeError) as exc:
@@ -826,13 +827,22 @@ def _core_events(connection: sqlite3.Connection, core_id: UUID) -> list[dict[str
             if key in seen_keys:
                 raise ValueError("duplicate operation key")
             seen_keys.add(key)
-            _witness_from_event_result(previous)
-            _witness_from_event_result(result)
+            previous_witness = _witness_from_event_result(previous)
+            result_witness = _witness_from_event_result(result)
             if (
                 UUID(previous["core_id"]) != core_id
                 or UUID(result["core_id"]) != core_id
             ):
                 raise ValueError("event witness names another core")
+            required_predecessor = (
+                DeploymentState.LEGACY_ACTIVE if kind == _ENTER_PENDING
+                else DeploymentState.CUTOVER_PENDING
+            )
+            if (
+                previous_witness.deployment_state is not required_predecessor
+                or result_witness != _result_witness(previous_witness, kind)
+            ):
+                raise ValueError("event does not preserve its transition witness")
             if detail["selector_generation"] < 0:
                 raise ValueError("invalid selector generation")
             require_digest(detail["selector_witness_digest"], "selector_witness_digest")
@@ -854,8 +864,55 @@ def _core_events(connection: sqlite3.Connection, core_id: UUID) -> list[dict[str
                 raise ValueError("event intent does not bind its transition evidence")
         except (KeyError, TypeError, ValueError, DeploymentAuthorityError) as exc:
             raise DeploymentAuthorityError("core maintenance evidence is incompatible") from exc
-        events.append({**detail, "maintenance_id": maintenance_id, "completion_witness": completion})
-    return events
+        events.append((completed_at_ns, {
+            **detail, "maintenance_id": maintenance_id, "completion_witness": completion,
+        }))
+    return _order_core_events(events)
+
+
+
+def _order_core_events(events: list[tuple[int, dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Resolve clock ties from transition evidence, never random identity.
+
+    The admitted graph is LEGACY -> PENDING -> LEGACY (abort), or
+    PENDING -> NATIVE (terminal). Every edge preserves all other witness
+    fields. Thus activation can only be the final event; with it excluded
+    until then, each predecessor has at most one possible edge kind.
+    Multiple matching receipts in one clock group are interchangeable edges:
+    if a complete chain exists, exchanging them proves its order ambiguous.
+    Walk one representative to check completeness, then refuse that ambiguity.
+    This is bounded-memory complete-chain validation, not permutation search.
+    """
+    ordered: list[dict[str, Any]] = []
+    predecessor: CoreDeploymentWitness | None = None
+    ambiguous = False
+    for _completed_at_ns, group in groupby(events, key=lambda item: item[0]):
+        remaining = [event for _, event in group]
+        while remaining:
+            candidates = []
+            for event in remaining:
+                previous = _witness_from_event_result(event["previous"])
+                if predecessor is None:
+                    matches = previous.deployment_state is DeploymentState.LEGACY_ACTIVE
+                else:
+                    matches = previous == predecessor
+                # A tied abort/new-pending/activation must take the abort first;
+                # activation cannot leave any later transition to be consumed.
+                if matches and not (
+                    event["transition_kind"] == _ACTIVATE
+                    and len(ordered) + 1 < len(events)
+                ):
+                    candidates.append(event)
+            if not candidates:
+                raise DeploymentAuthorityError("core maintenance evidence predecessor chain is inconsistent")
+            ambiguous = ambiguous or len(candidates) > 1
+            event = candidates[0]
+            remaining.remove(event)
+            ordered.append(event)
+            predecessor = _witness_from_event_result(event["result"])
+    if ambiguous:
+        raise DeploymentAuthorityError("core maintenance evidence order is ambiguous at a shared timestamp")
+    return ordered
 
 
 def _root_disposition_events(connection: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -1245,28 +1302,34 @@ def _data_root(value: str | Path) -> Path:
 
 def _open_readonly_core(path: Path) -> sqlite3.Connection:
     """Open a qualified core solely for resolver inspection, with no WAL setup."""
-
     from .live_session import current_session
     session = current_session()
     if session is not None and not session._internal:
-        borrowed = session.borrow(path, 'ro')
+        borrowed = session.borrow(path, "ro")
         if borrowed is not None:
             return borrowed
+
     from .runtime_qualification import qualify_runtime
 
     qualify_runtime()
+    from .post_write_health import physical_connection_scope, IntegrityConnection
+    physical = physical_connection_scope(path)
     try:
         connection = sqlite_connect(
             f"{path.as_uri()}?mode=ro",
             uri=True,
             isolation_level=None,
             check_same_thread=True,
+            **({'factory': IntegrityConnection} if physical is not None else {}),
         )
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA query_only = ON")
+        if physical is not None:
+            physical.bind(connection)
         return connection
     except sqlite3.Error as exc:
         raise DeploymentAuthorityError("contained core cannot be opened read-only") from exc
+
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:

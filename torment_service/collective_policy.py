@@ -94,8 +94,10 @@ class ReingestTracker:
         # In-memory caches (loaded from disk on startup)
         self._reingested: Set[str] = set()       # "agent_id|event_id" pairs
         self._agent_timestamps: Dict[str, List[int]] = {}  # agent_id -> list of timestamps
-
-        self._load()
+        from .substrate.echo_sql import discover
+        self._sql = discover(data_dir, workspace_id)
+        if self._sql is None:
+            self._load()
 
     def _load(self) -> None:
         """Warm caches from disk."""
@@ -122,11 +124,14 @@ class ReingestTracker:
 
     def is_duplicate(self, agent_id: str, event_id: str) -> bool:
         """Check if this event has already been reingested into this agent."""
-        return f"{agent_id}|{event_id}" in self._reingested
+        return (f"{agent_id}|{event_id}" in self._reingested or
+                (self._sql is not None and self._sql.duplicate(agent_id, event_id)))
 
     def count_recent(self, agent_id: str, window_seconds: int) -> int:
         """Count reingests for this agent within the time window."""
         cutoff = int(time.time()) - window_seconds
+        if self._sql is not None:
+            return self._sql.recent(agent_id, cutoff)
         timestamps = self._agent_timestamps.get(agent_id, [])
         return sum(1 for ts in timestamps if ts >= cutoff)
 
@@ -139,6 +144,10 @@ class ReingestTracker:
             "ts": now,
         }
         with self._lock:
+            if self._sql is not None:
+                self._sql.track(agent_id, event_id, now)
+                self._reingested.add(f"{agent_id}|{event_id}")
+                return
             self._reingested.add(f"{agent_id}|{event_id}")
             self._agent_timestamps.setdefault(agent_id, []).append(now)
             with open(self._log_path, "a", encoding="utf-8") as f:
@@ -158,7 +167,7 @@ class ReingestTracker:
         """
         key = f"{agent_id}|{event_id}"
         with self._lock:
-            if key in self._reingested:
+            if self.is_duplicate(agent_id, event_id):
                 return False  # duplicate
             self._reingested.add(key)
             return True  # reserved
@@ -176,6 +185,9 @@ class ReingestTracker:
             "ts": now,
         }
         with self._lock:
+            if self._sql is not None:
+                self._sql.track(agent_id, event_id, now)
+                return
             self._agent_timestamps.setdefault(agent_id, []).append(now)
             with open(self._log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, separators=(",", ":")) + "\n")

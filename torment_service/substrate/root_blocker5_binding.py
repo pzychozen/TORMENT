@@ -7,6 +7,7 @@ provider, or create another deployment authority.
 """
 
 from __future__ import annotations
+from .native_retention_contract import deployment_profile_from_payload
 from ..diagnostic_query_timing import timed
 
 from dataclasses import dataclass
@@ -1161,8 +1162,7 @@ def _require_profile_matches_description(
 ) -> None:
     lane = description.target_representation_lane
     if (
-        profile.compression_enabled
-        or profile.deep_memory_enabled
+        not profile.is_qualified
         or profile.representation_provider != lane.provider
         or profile.representation_model != lane.model
         or profile.representation_dimension != lane.dimension
@@ -1280,7 +1280,7 @@ def _profile_digest_from_payload(value: object) -> str:
     if not isinstance(value, dict):
         raise RootBlocker5BindingRefused("root envelope record profile is malformed")
     try:
-        return QualifiedDeploymentProfile(**value).digest
+        return deployment_profile_from_payload(value).digest
     except (TypeError, ValueError, DeploymentAuthorityError) as exc:
         raise RootBlocker5BindingRefused("root envelope record profile is invalid") from exc
 

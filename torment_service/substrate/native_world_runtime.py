@@ -9,6 +9,7 @@ from __future__ import annotations
 from .live_session import namespace_boundary
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
 import logging
@@ -185,9 +186,21 @@ class _WorldEntry:
 
 
 @dataclass
+class _PublicWorldAdvance:
+    """Progress for one public operation in one live world, never a checkpoint."""
+
+    step: int
+    advanced: bool = False
+    trajectory_attempted: bool = False
+    classifications: dict[int, tuple[UUID, int, str]] | None = None
+    classified: set[int] = field(default_factory=set)
+
+
+@dataclass
 class _WorldScope:
     world: SeedWorld = field(default_factory=SeedWorld)
     entries: dict[int, _WorldEntry] = field(default_factory=dict)
+    public_advances: dict[str, _PublicWorldAdvance] = field(default_factory=dict)
 
 
 class NativeWorldProcessState:
@@ -196,6 +209,29 @@ class NativeWorldProcessState:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._scopes: dict[tuple[UUID, UUID], _WorldScope] = {}
+        self._public_operation: ContextVar[str | None] = ContextVar("native_public_world_operation", default=None)
+
+    @contextmanager
+    def public_operation(self, native_operation_key: str) -> Iterator[None]:
+        """Bind only the native public executor; direct consumers stay call-indexed.
+
+        The context carries identity, not authority or a logical-step watermark.
+        Progress lives with the exact process world and is lost with that owner.
+        """
+        if not isinstance(native_operation_key, str) or not native_operation_key:
+            raise ValueError("native public world operation requires its operation key")
+        token = self._public_operation.set(native_operation_key)
+        try:
+            yield
+        finally:
+            self._public_operation.reset(token)
+
+    def complete_public_operation(self, native_operation_key: str) -> None:
+        """Release progress only after the existing durable COMPLETE receipt."""
+        with self._lock:
+            for scope in self._scopes.values():
+                scope.public_advances.pop(native_operation_key, None)
+
 
     @contextmanager
     def locked_scope(
@@ -277,10 +313,19 @@ class NativeWorldRuntime(WorldRuntimePort):
             raise ValueError("born_step must be a non-negative integer")
         snapshots = self._snapshots()
         source = _source_for_eid(snapshots, eid)
+        # Creation evidence and current memory truth have different lifetimes.
+        # The router supplies its original committed source result on recovery;
+        # later reinforcement must not turn that result into current truth.
+        creation = self._reads.get_memory_revision(
+            legacy_source_namespace_id=self._namespace, eid=eid,
+            revision_id=memory_revision_id,
+        )
         if (
-            source.object_id != memory_object_id
-            or source.revision_id != memory_revision_id
-            or source.revision_ordinal != memory_revision_ordinal
+            creation.object_id != memory_object_id
+            or creation.revision_ordinal != memory_revision_ordinal
+            or source.object_id != creation.object_id
+            or source.semantic_scope_id != creation.semantic_scope_id
+            or source.revision_ordinal < creation.revision_ordinal
         ):
             raise SubstrateInvariantViolation("fresh native world source does not match committed A3C2 result")
         with self._process_state.locked_scope(
@@ -298,6 +343,11 @@ class NativeWorldRuntime(WorldRuntimePort):
                     raise SubstrateInvariantViolation("fresh native world registration conflicts with live topology")
                 self._assert_current(scope, snapshots)
                 return
+            # Only an existing, exactly current live entry may acknowledge a
+            # historical creation. Never respawn old payload/kinematics over an
+            # evolved memory, nor manufacture a missing numerical history.
+            if source.revision_id != creation.revision_id:
+                raise SubstrateInvariantViolation("evolved native creation has no current world entry")
             expected = tuple(scope.entries)
             actual = tuple(item.eid for item in snapshots)
             if actual != (*expected, eid):
@@ -422,11 +472,55 @@ class NativeWorldRuntime(WorldRuntimePort):
                 raise SubstrateInvariantViolation(
                     "native world has an unacknowledged materialized diagnostic successor"
                 )
-            namespace_boundary('world-advance')
-            scope.world.step()
-            if trajectory_evidence is not None:
+            operation_key = self._process_state._public_operation.get()
+            progress = None
+            if operation_key is not None:
+                progress = scope.public_advances.setdefault(
+                    operation_key, _PublicWorldAdvance(step=int(step)),
+                )
+                if progress.step != int(step):
+                    raise SubstrateInvariantViolation("public world operation changed its prepared step")
+            if progress is None or not progress.advanced:
+                namespace_boundary('world-advance')
+                if progress is None:
+                    scope.world.step()
+                else:
+                    # SeedWorld has no I/O. Preserve its arrays/history lengths
+                    # so an interrupted numerical call can be retried without
+                    # retaining half an advance. Direct calls are unchanged.
+                    saved = [(e, e.pos, e.vel, tuple(e.trail),
+                              len(e.r_history), len(e.z_history),
+                              len(e.x_history), len(e.y_history))
+                             for e in scope.world.entities if e.alive]
+                    try:
+                        scope.world.step()
+                    except BaseException:
+                        for e, pos, vel, trail, nr, nz, nx, ny in saved:
+                            e.pos, e.vel = pos, vel
+                            e.trail[:] = trail
+                            del e.r_history[nr:]
+                            del e.z_history[nz:]
+                            del e.x_history[nx:]
+                            del e.y_history[ny:]
+                        raise
+                    progress.advanced = True
+            if progress is not None and progress.classifications is None:
+                # Freeze this call's existing classifier result before any
+                # external writer or classification boundary can interrupt it.
+                progress.classifications = {
+                    eid: (entry.revision_id, entry.revision_ordinal,
+                          str(classify_trajectory(entry.entity.r_history)))
+                    for eid, entry in scope.entries.items()
+                    if int(step) % 50 == 0 and entry.entity.alive
+                }
+            if trajectory_evidence is not None and (progress is None or not progress.trajectory_attempted):
                 try:
                     namespace_boundary('trajectory-step')
+                    # Best-effort evidence is not physics or restart authority.
+                    # An interrupted external append has no atomic receipt;
+                    # do not pretend it is safe to append the same frame again.
+                    if progress is not None:
+                        progress.trajectory_attempted = True
                     trajectory_evidence.write_step(tuple(scope.world.entities), step=int(step))
                 except Exception as exc:
                     log.debug("Trajectory log skipped at step=%s: %s", step, exc)
@@ -436,13 +530,23 @@ class NativeWorldRuntime(WorldRuntimePort):
                 entity = entry.entity
                 if not entity.alive:
                     continue
-                label = str(classify_trajectory(entity.r_history))
+                if progress is None:
+                    label = str(classify_trajectory(entity.r_history))
+                else:
+                    planned = progress.classifications.get(eid)
+                    if planned is None or eid in progress.classified:
+                        continue
+                    revision_id, revision_ordinal, label = planned
+                    if (entry.revision_id, entry.revision_ordinal) != (revision_id, revision_ordinal):
+                        raise SubstrateInvariantViolation("unfinished world classification source changed")
                 namespace_boundary('world-classification')
                 entity.payload["traj_label"] = label
                 entity.payload["traj_last_classify_step"] = int(step)
                 entry.diagnostic = _WorldDiagnosticOverlay(
                     entry.revision_id, entry.revision_ordinal, label, int(step),
                 )
+                if progress is not None:
+                    progress.classified.add(eid)
                 if trajectory_evidence is not None:
                     try:
                         namespace_boundary('trajectory-classification')

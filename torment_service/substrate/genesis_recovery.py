@@ -206,13 +206,14 @@ def _verify_external(root, completion):
         paths = tuple(_checked_path(root, root / path) for path in i4._agent_owner_paths(intent, agent["agent_id"]))
         # Use the existing owner's strict decoder and continuing stable projection.
         # IdentityStore.__init__ creates directories, so recovery uses no constructor.
-        identity = IdentityStore.identity_from_strict_json(paths[2].read_bytes())
+        identity = IdentityStore.identity_from_strict_json(paths[2].read_bytes(), allow_runtime_overlay=True)
         expected = AgentIdentity(workspace["workspace_id"], agent["agent_id"], agent["identity_seed"],
             agent["initial_overlay"], created["identity_created_ts"], created["identity_created_ts"])
         if exact_json(IdentityStore.stable_identity_projection(identity)) != exact_json(IdentityStore.stable_identity_projection(expected)):
             raise NativeGenesisRecoveryRefused("Genesis stable identity changed")
         if agent["character"]["mode"] == "ENABLED":
-            seed = CharacterStore.seed_from_strict_json(paths[-1].read_bytes())
+            seed = CharacterStore.seed_from_strict_json(paths[-1].read_bytes(),
+                allow_motifless=value.get("motif_memory_enabled", True) is False)
             evidence = completion.seed_completion_for(agent["agent_id"]).payload()
             if (exact_json(CharacterStore.stable_seed_projection(seed)) != exact_json(CharacterStore.stable_seed_projection(i4._seed(intent, agent["agent_id"])))
                 or seed.seed_eids != evidence["seed_eids"] or seed.seed_motif_id != evidence["seed_motif_id"]):

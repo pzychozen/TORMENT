@@ -159,6 +159,7 @@ class LegacyAuthorizedSharedProposalStorage:
             agent_id="collective",
             summary=summary,
             attach_threshold=0.62,
+            **({"source_graph": self._shared_graph} if hasattr(self._motif_registry, "sources") else {}),
         )
 
     def update_motif_maintenance(self, policy: dict[str, Any]) -> dict[str, Any]:

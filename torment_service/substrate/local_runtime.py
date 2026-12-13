@@ -11,30 +11,50 @@ def create_local_or_standard(data_root, configuration=None):
     from .live_cleanup import LiveCleanupError
     root = Path(data_root).expanduser().resolve()
     live = requested_mode(root) == 'fast-solo'
+    from ..numerical_continuity import enabled, install
+    continuation=enabled(root)
+    from .live_session import current_session
+    active = current_session()
     if live and not root.is_dir():
         raise public.PublicRuntimeStartupRefused('fast-solo requires an existing admitted Genesis home')
     with public._RUNTIME_LOCK:
         if root in _PARTIAL_CONSTRUCTIONS:
             raise public.PublicRuntimeStartupRefused('partial startup cleanup pending; explicitly retry close')
         existing = public._RUNTIME_CACHE.get(root)
+        if not live and active is not None:
+            host = vars(existing).get('_qualified_host') if existing is not None else None
+            if (host is None or active.execution_policy != 'standard'
+                    or vars(existing).get('_live_session') is not active
+                    or host.thread != threading.get_ident() or not host.depth):
+                raise public.PublicRuntimeStartupRefused('close the active owner before opening another runtime')
+            active.require_owned()
         if existing is not None:
             if vars(existing).get('_closed'):
                 raise public.PublicRuntimeStartupRefused('previous cleanup requires explicit close/retry')
             session = vars(existing).get('_live_session')
-            if bool(session) != live:
+            host = vars(existing).get('_qualified_host')
+            if bool(session) != live and not (host is not None and not live):
                 raise public.PublicRuntimeStartupRefused('close the current runtime before changing local mode')
-            if session is not None:
+            if live and host is not None:
+                raise public.PublicRuntimeStartupRefused('close the current runtime before changing local mode')
+            if session is not None and (host is None or session is active):
                 if vars(existing).get('_closed'):
                     raise public.PublicRuntimeStartupRefused('previous local cleanup requires explicit close/retry')
                 session.guard()
             return public._create_public_runtime_standard(root, configuration)
         # Standard POSIX paths acquire no Windows resource. Windows standard
         # instances share one home lock; fast mode owns it exclusively.
-        lock = HomeLock(root, exclusive=live) if os.name == 'nt' else None
+        lock = HomeLock(root, exclusive=live or continuation) if os.name == 'nt' or continuation else None
         if lock is not None:
             lock.require_owner_release()
         runtime = None
         try:
+            from .collective_sql import verify_archives
+            from .proposal_sql import verify_archives as verify_proposal_archives
+            verify_archives(root)
+            verify_proposal_archives(root)
+            from .echo_sql import verify_archives as verify_echo_archives
+            verify_echo_archives(root)
             runtime = public._create_public_runtime_standard(root, configuration)
             runtime._live_home_lock = lock
             runtime._live_cache_root = root
@@ -62,6 +82,12 @@ def create_local_or_standard(data_root, configuration=None):
                 finally:
                     session._internal = False
                 session.guard()
+            if continuation and not live:admit_exclusive_host(runtime, lock)
+            if continuation:
+                from contextlib import nullcontext
+                host = vars(runtime).get("_qualified_host")
+                with host.operation() if host is not None else nullcontext():
+                    install(runtime)
             return runtime
         except BaseException as startup_error:
             failed_session = getattr(startup_error, 'session', None)
@@ -113,3 +139,86 @@ def retry_partial_construction(root):
             _close_standard_owner(holder)
             if holder._standard_close_complete:
                 _PARTIAL_CONSTRUCTIONS.pop(root)
+
+
+def admit_exclusive_host(runtime, lock):
+    """Reuse the existing admitted resource for an already exclusive native host.
+
+    Does not select fast receipt format, alter chronology or acquire new locks.
+    Shared standard owners keep their existing independent-connection contract.
+    """
+    owner = runtime.native_owner
+    if not runtime.native_mode or owner is None or owner._genesis_completion is None:
+        return  # Historical non-Genesis routes keep their existing qualification.
+    from .home_ownership import HomeLock
+    if (not isinstance(lock, HomeLock) or lock._lock_handle is None
+            or not lock.exclusive or lock.root != owner.authority_facts.data_root):
+        raise ValueError('admitted host requires its existing exclusive ownership')
+    runtime._qualified_host = QualifiedHost(runtime, lock)
+
+
+class QualifiedHost:
+    """Existing exclusive host, bounded thread-owned admitted operations.
+
+    A standard host can receive workers on different threads. Its connections
+    never cross those threads and its standard receipt format does not change.
+    Nested calls share one admitted resource; the next top-level operation gets
+    a fresh qualification epoch. No authority or numerical state is cached here.
+    """
+    def __init__(self, runtime, lock):
+        self.runtime, self.lock = runtime, lock
+        self.gate = threading.RLock()
+        self.depth = 0
+        self.thread = None
+
+    def operation(self):
+        from contextlib import contextmanager
+        @contextmanager
+        def enter():
+            from .live_session import LiveSession
+            from .admitted_runtime import AdmittedRuntime
+            with self.gate:
+                if self.depth:
+                    if self.thread != threading.get_ident():
+                        raise RuntimeError('host operation belongs to another thread')
+                    yield
+                    return
+                runtime = self.runtime
+                owner = runtime.native_owner
+                owner._require_open()
+                if vars(runtime).get('_live_session') is not None:
+                    raise RuntimeError('previous host operation cleanup is pending; explicitly retry close')
+                if self.lock._lock_handle is None or not self.lock.exclusive:
+                    raise RuntimeError('exclusive host ownership was lost')
+                self.depth, self.thread = 1, threading.get_ident()
+                session = None
+                try:
+                    try:
+                        session = LiveSession(owner.authority_facts.core_database_path,
+                            expected_core_id=owner.authority_facts.core_id, home_lock=self.lock,
+                            manage_home_lock=False, execution_policy='standard')
+                    except BaseException as error:
+                        session = getattr(error, 'session', None)
+                        if session is not None:
+                            runtime._live_session = owner._live_session = session
+                        raise
+                    runtime._live_session = owner._live_session = session
+                    try:
+                        resource = AdmittedRuntime(owner, session, allow_roster=True)
+                    except BaseException:
+                        session.invalidate('host admission failed')
+                        raise
+                    owner._admitted_runtime = session._admitted_runtime = resource
+                    yield
+                finally:
+                    try:
+                        if session is not None:session.close(release_lock=False)
+                    finally:
+                        # Never discard a handle whose physical release failed.
+                        if session is None or session._closed:
+                            vars(runtime).pop('_live_session',None)
+                            vars(owner).pop('_live_session',None)
+                            vars(owner).pop('_admitted_runtime',None)
+                        self.depth, self.thread = 0, None
+        return enter()
+

@@ -24,6 +24,7 @@ class NativeMotifMergeRuntime:
         routing_scope: NativeFabricRoutingScope,
         domain_id: str,
         process_order: NativeMotifProcessOrder,
+        allow_new_merge: bool = True,
     ) -> None:
         if not isinstance(routing_scope, NativeFabricRoutingScope):
             raise ValueError("native motif merge requires a claimed routing scope")
@@ -35,6 +36,25 @@ class NativeMotifMergeRuntime:
         self._scope = routing_scope
         self._domain_id = domain_id
         self._process_order = process_order
+        if type(allow_new_merge) is not bool:
+            raise ValueError('allow_new_merge must be Boolean')
+        self._allow_new_merge = allow_new_merge
+        self._connection = connection
+
+    def _operation_key(self, suggestion):
+        timestamp = suggestion.get('created_ts')
+        if not isinstance(timestamp, int):
+            raise ValueError('native motif merge suggestion requires an integer created_ts')
+        return '|'.join(('NATIVE_MOTIF_MERGE', self._scope.runtime_scope.workspace_id,
+            self._scope.runtime_scope.scope_kind, self._scope.runtime_scope.qualifier,
+            self._domain_id, str(self._scope.runtime_scope.legacy_source_namespace_id),
+            str(self._scope.runtime_scope.semantic_scope_id), _text(suggestion, 'a'),
+            _text(suggestion, 'b'), str(timestamp), _text(suggestion, 'suggestion_id')))
+
+    def has_committed_suggestion(self, suggestion):
+        return self._connection.execute(
+            'SELECT 1 FROM operations WHERE idempotency_namespace_id=? AND idempotency_key=?',
+            (self._scope.idempotency_namespace_id.bytes, self._operation_key(suggestion))).fetchone() is not None
 
     def merge_suggestion(
         self,
@@ -56,19 +76,13 @@ class NativeMotifMergeRuntime:
             timestamp = suggestion.get("created_ts")
             if not isinstance(timestamp, int):
                 raise ValueError("native motif merge suggestion requires an integer created_ts")
-            key = "|".join((
-                "NATIVE_MOTIF_MERGE",
-                self._scope.runtime_scope.workspace_id,
-                self._scope.runtime_scope.scope_kind,
-                self._scope.runtime_scope.qualifier,
-                self._domain_id,
-                str(self._scope.runtime_scope.legacy_source_namespace_id),
-                str(self._scope.runtime_scope.semantic_scope_id),
-                a,
-                b,
-                str(timestamp),
-                suggestion_id,
-            ))
+            key = self._operation_key(suggestion)
+            if not self._allow_new_merge:
+                # OFF stops new decisions, not completion of an already
+                # committed original merge. The semantic writer below still
+                # checks its exact canonical intent before returning replay.
+                if not self.has_committed_suggestion(suggestion):
+                    raise ValueError('motif merging is disabled for this owner')
             result = self._service.merge_motifs(
                 idempotency_namespace_id=self._scope.idempotency_namespace_id,
                 idempotency_key=key,

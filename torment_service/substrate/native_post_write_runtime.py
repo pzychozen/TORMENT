@@ -6,6 +6,7 @@ then explicitly supply the native route result that precedes ``run``.
 """
 from __future__ import annotations
 from .live_session import namespace_boundary
+from .native_retention_runtime import NativeRetentionRuntimeBinding, run_native_retention, RETENTION_CONTRACT
 
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -32,6 +33,7 @@ from torment_service.motif_geometry_port import (
     NativeScopedMotifGeometryAdapter,
 )
 from torment_service.motif_maintenance import NativeMotifMaintenanceAdapter
+from torment_service.motif_options import from_prepared as prepared_motif_options
 
 from .connection import open_existing_native_core_connection
 from .errors import SubstrateConfigurationError, SubstrateInvariantViolation
@@ -115,6 +117,18 @@ class NativePostWriteQualificationProfile:
             NativePostWriteBehavior.UNSUPPORTED, NativePostWriteBehavior.UNSUPPORTED,
             NativePostWriteBehavior.UNSUPPORTED,
         )
+
+    @classmethod
+    def with_native_retention(cls, *, shared=False, private_true_split=False):
+        if shared and private_true_split:
+            raise ValueError('a private split cannot select a shared tail')
+        base=(cls.core_staging_with_shared_integrated_default() if shared else
+              cls.core_staging_with_i4e_private_tail() if private_true_split else
+              cls.core_staging_with_i4f_private_tail())
+        changes=dict(compression=NativePostWriteBehavior.QUALIFIED,deep_memory=NativePostWriteBehavior.QUALIFIED)
+        if shared:
+            changes['shared_compression_disabled_noop']=NativePostWriteBehavior.DISABLED_FOR_PROFILE
+        return replace(base,**changes)
 
     @classmethod
     def core_staging_with_character(cls) -> "NativePostWriteQualificationProfile":
@@ -354,8 +368,15 @@ class NativePostWriteQualificationConfiguration:
     shared_integrated_default_required: bool = False
     private_trajectory_evidence_binding: NativePrivateTrajectoryEvidenceBinding | None = None
     private_checkpoint_snapshot_binding: NativePrivateCheckpointSnapshotBinding | None = None
+    retention_binding: NativeRetentionRuntimeBinding | None = None
+    general_proposal_recovery: Any | None = None
+    collective_publication_recovery: Any | None = None
+    private_motif_workflow_owner_qualified: bool = False
+    allow_motifless_seed: bool = False
 
     def __post_init__(self) -> None:
+        if self.retention_binding is not None and not isinstance(self.retention_binding,NativeRetentionRuntimeBinding):
+            raise ValueError("retention_binding must be NativeRetentionRuntimeBinding")
         if not isinstance(self.routing_scope, NativeFabricRoutingScope):
             raise ValueError("routing_scope must be NativeFabricRoutingScope")
         if not isinstance(self.profile, NativePostWriteQualificationProfile):
@@ -401,6 +422,8 @@ class NativePostWriteQualificationConfiguration:
             "shared_hivemind_packet_emission_required", "shared_trajectory_evidence_required",
             "shared_checkpoint_snapshot_required", "shared_compression_disabled_noop_required",
             "shared_integrated_default_required",
+            "private_motif_workflow_owner_qualified",
+            "allow_motifless_seed",
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be a boolean")
@@ -566,7 +589,10 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
                 namespace_boundary('consumer-srg')
                 consumers._run_srg_collision(context)
                 namespace_boundary('consumer-hivemind')
-                consumers._run_hivemind(context)
+                if self._configuration.collective_publication_recovery is None:
+                    consumers._run_hivemind(context)
+                else:
+                    self._configuration.collective_publication_recovery.run(context, deps, consumers)
                 if self._configuration.motif_suggestion_maintenance_required:
                     namespace_boundary('consumer-motif')
                     consumers._run_motif_maintenance_and_anchors(context)
@@ -583,8 +609,12 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
             if self._private_checkpoint_snapshot_enabled:
                 namespace_boundary('consumer-checkpoint')
                 self._run_private_checkpoint_snapshot(connection, context)
+            self._run_retention(connection,context,witness)
             namespace_boundary('consumer-proposal')
-            proposal_id = consumers._run_proposal(context)
+            if self._configuration.general_proposal_recovery is None:
+                proposal_id = consumers._run_proposal(context)
+            else:
+                proposal_id = self._configuration.general_proposal_recovery.run(context, deps, consumers._run_proposal)
             if self._private_bridge_suggestions_enabled:
                 namespace_boundary('consumer-bridges')
                 consumers._run_bridges(context)
@@ -634,6 +664,7 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
             if self._private_i4e_enabled:
                 namespace_boundary('split-consumer-checkpoint')
                 self._run_private_checkpoint_snapshot(connection, context)
+            self._run_retention(connection,context,witness)
         return FabricPostWriteOutcome()
 
     @staticmethod
@@ -923,7 +954,10 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
             self._run_shared_checkpoint_snapshot(connection, context)
             # D6 was preflighted above.  Compression is intentionally a real
             # no-op here, before the ordinary shared proposal gate and B1.
-            self._run_shared_compression_disabled_noop()
+            if self._configuration.retention_binding is not None:
+                self._run_retention(connection,context,witness)
+            else:
+                self._run_shared_compression_disabled_noop()
             proposal_id = consumers._run_proposal(context)
             run_bridge_suggestions(
                 context,
@@ -937,6 +971,19 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
         return NativeSharedIntegratedPostWriteOutcome(
             FabricPostWriteOutcome(proposal_id=proposal_id), tuple(scopes), tuple(ready_memory_eids),
         )
+
+    def _run_retention(self,connection,context,witness):
+        binding=self._configuration.retention_binding
+        if binding is None:
+            return
+        _validate_retention_binding(self._capability,self._configuration)
+        try:
+            return run_native_retention(connection,capability=self._capability,binding=binding,
+                owner=self._configuration.external.owner,context=context,
+                parent_native_operation_key=witness.native_operation_key or 'NATIVE_POST_WRITE_NO_WRITE')
+        except Exception as exc:
+            self._configuration.external.owner._log.exception('native retention operation failed: %s',exc)
+            raise
 
     def _run_shared_compression_disabled_noop(self) -> None:
         """D6's qualified semantic no-op in E1's exact legacy slot."""
@@ -1155,18 +1202,19 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
         """Keep M1/D0/D1's independent fail-soft boundaries in legacy order."""
         deps = consumers._deps
         policy = deps.workspace.domain_policies.get(context.chosen_domain, {})
-        try:
-            assert deps.motif_runtime is not None
-            deps.motif_runtime.update_entropy_and_suggest(
-                target_n=int(policy.get("motif_entropy_target_n", 24)),
-                entropy_high=float(policy.get("motif_entropy_high", 0.72)),
-                sim_threshold=float(policy.get("motif_merge_similarity", 0.93)),
-                max_suggestions=int(policy.get("motif_merge_max_suggestions", 20)),
-                auto_merge=bool(policy.get("auto_merge_motifs", False)),
-                auto_merge_trigger=float(policy.get("auto_merge_entropy_trigger", 0.80)),
-            )
-        except Exception as exc:
-            deps.owner._log.debug("motif entropy update failed for domain=%s: %s", context.chosen_domain, exc)
+        if prepared_motif_options(context).memory:
+            try:
+                assert deps.motif_runtime is not None
+                deps.motif_runtime.update_entropy_and_suggest(
+                    target_n=int(policy.get("motif_entropy_target_n", 24)),
+                    entropy_high=float(policy.get("motif_entropy_high", 0.72)),
+                    sim_threshold=float(policy.get("motif_merge_similarity", 0.93)),
+                    max_suggestions=int(policy.get("motif_merge_max_suggestions", 20)),
+                    auto_merge=bool(policy.get("auto_merge_motifs", False)),
+                    auto_merge_trigger=float(policy.get("auto_merge_entropy_trigger", 0.80)),
+                )
+            except Exception as exc:
+                deps.owner._log.debug("motif entropy update failed for domain=%s: %s", context.chosen_domain, exc)
         derived_context = DerivedMemoryRuntimeContext(
             workspace_id=context.workspace_id,
             agent_id=context.agent_id,
@@ -1241,6 +1289,8 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
                 data_dir=data_dir,
                 workspace_id=runtime_scope.workspace_id,
                 domain_id=context.chosen_domain,
+                private_agent_id=(runtime_scope.agent_id
+                    if self._configuration.private_motif_workflow_owner_qualified else None),
                 merge_mutator=(
                     NativeMotifMergeRuntime(
                         connection,
@@ -1261,6 +1311,12 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
             store = external.character_store
             if store is None:
                 raise SubstrateConfigurationError("Character-qualified post-write requires CharacterStore")
+            from uuid import UUID
+            from .schema import require_current_schema
+            character_recovery_identity = (
+                str(UUID(bytes=require_current_schema(connection).core_id)),
+                str(runtime_scope.legacy_source_namespace_id), witness.native_operation_key,
+            ) if witness.native_operation_key is not None else None
             character_drift = NativeCharacterDriftRuntime(
                 configuration=NativeCharacterDriftRuntimeConfiguration(
                     workspace_id=scope.runtime_scope.workspace_id,
@@ -1273,6 +1329,9 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
                     character_enabled=bool(getattr(external.owner, "_character_enable", False)),
                     drift_every=int(getattr(external.owner, "_character_drift_every", 1)),
                     embedding_cache_enabled=True,
+                    recovery_identity=character_recovery_identity,
+                    motif_memory_enabled=prepared_motif_options(context).memory,
+                    allow_motifless_seed=self._configuration.allow_motifless_seed,
                 ),
                 store=store,
                 memory_read=memory,
@@ -1289,6 +1348,7 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
                     routing_scope=scope,
                     representation_lane=self._capability.binding.representation_lane,
                     embedder=embedder,
+                    motif_memory_enabled=prepared_motif_options(context).memory,
                 ),
                 world_process_state=self._capability.world_process_state,
                 motif_process_order=self._capability.process_order,
@@ -1460,7 +1520,24 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
         if current != [
             (native_id_to_bytes(result.memory_object_id), native_id_to_bytes(result.memory_revision_id))
         ]:
-            raise SubstrateInvariantViolation("native route result is not current native memory truth")
+            # R25: the saved create result is historical operation evidence.
+            # Qualify both revisions through the scoped native reader; retain
+            # the exact original operation-output ownership check below.
+            from .compat import NativeMemoryCompatibilityFacade
+            reads = NativeMemoryCompatibilityFacade(connection)
+            original = reads.get_memory_revision(
+                legacy_source_namespace_id=scope.legacy_source_namespace_id,
+                eid=result.eid, revision_id=result.memory_revision_id,
+            )
+            latest = reads.get_memory_by_eid(
+                legacy_source_namespace_id=scope.legacy_source_namespace_id, eid=result.eid,
+            )
+            if (result.reinforced or original.object_id != result.memory_object_id
+                    or latest.object_id != original.object_id
+                    or latest.semantic_scope_id != original.semantic_scope_id
+                    or latest.revision_ordinal <= original.revision_ordinal
+                    or current != [(native_id_to_bytes(latest.object_id), native_id_to_bytes(latest.revision_id))]):
+                raise SubstrateInvariantViolation("native route result is not qualified historical creation truth")
         source_key = (
             f"NATIVE_REINFORCEMENT:SOURCE:NATIVE_FABRIC_REINFORCEMENT:{witness.native_operation_key}"
             if result.reinforced
@@ -1500,7 +1577,8 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
         if self._configuration.motif_suggestion_maintenance_required:
             if profile.motif_suggestion_maintenance is not NativePostWriteBehavior.QUALIFIED:
                 _refuse(profile.motif_suggestion_maintenance, "motif suggestion maintenance")
-        if bool(policy.get("auto_merge_motifs", False)):
+        if (bool(policy.get("auto_merge_motifs", False))
+                and profile.motif_auto_merge is not NativePostWriteBehavior.QUALIFIED):
             _refuse(profile.motif_auto_merge, "motif auto-merge")
         character_due = bool(getattr(owner, "_character_enable", False)) and context.stored and (
             int(context.step) > 0 and int(context.step) % int(getattr(owner, "_character_drift_every", 1)) == 0
@@ -1509,7 +1587,10 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
             _refuse(profile.character, "Character drift")
         compression_due = bool(getattr(owner, "_compress_enable", False)) and int(context.step) >= int(getattr(owner, "_compress_min_step", 0))
         if compression_due:
-            _refuse(profile.compression, "compression")
+            if self._configuration.retention_binding is None:
+                _refuse(profile.compression, "compression")
+            else:
+                _validate_retention_binding(self._capability,self._configuration)
         checkpoint_due = bool(getattr(owner, "_checkpoint_enable", False)) and int(context.step) > 0 and (
             int(context.step) % int(getattr(owner, "_checkpoint_interval", 1)) == 0
         )
@@ -1532,7 +1613,10 @@ class NativeFabricPostWriteAdapter(FabricPostWriteRuntimePort):
                     "private bridge profile requires an injected random_chance dependency"
                 )
         if self._configuration.deep_memory_required:
-            _refuse(profile.deep_memory, "deep memory")
+            if self._configuration.retention_binding is None:
+                _refuse(profile.deep_memory, "deep memory")
+            else:
+                _validate_retention_binding(self._capability,self._configuration)
 
     def _validate_shared_bridge_pre_effect(self, context: FabricPostWriteContext) -> None:
         configuration = self._configuration
@@ -1636,6 +1720,8 @@ def prepare_native_fabric_post_write_adapter(
         raise SubstrateConfigurationError("post-write adapter requires explicit qualification configuration")
     if configuration.routing_scope not in capability.routing_scopes:
         raise SubstrateConfigurationError("post-write configuration scope is not prepared by capability")
+    if configuration.retention_binding is not None:
+        _validate_retention_binding(capability,configuration)
     scope = configuration.routing_scope
     template = configuration.derived_runtime_template
     if scope.runtime_scope.scope_kind == "PRIVATE_AGENT":
@@ -1811,13 +1897,19 @@ def _validate_shared_integrated_configuration(
     _require_qualified(profile.shared_hivemind_packet_emission, "shared Hivemind packet emission")
     _require_qualified(profile.shared_trajectory_evidence, "shared trajectory evidence")
     _require_qualified(profile.shared_checkpoint_snapshot, "shared checkpoint snapshot")
-    _require_qualified(profile.shared_compression_disabled_noop, "shared compression disabled no-op")
+    if configuration.retention_binding is None:
+        _require_qualified(profile.shared_compression_disabled_noop, "shared compression disabled no-op")
+    else:
+        _validate_retention_binding(capability,configuration)
+        if profile.shared_compression_disabled_noop is not NativePostWriteBehavior.DISABLED_FOR_PROFILE:
+            raise SubstrateConfigurationError("retention profile must replace the disabled compression slot")
     _require_qualified(profile.shared_trigger_character_noop, "shared Character no-op")
     _require_qualified(profile.motif_auto_merge, "motif auto-merge")
-    if profile.compression is not NativePostWriteBehavior.UNSUPPORTED:
-        raise SubstrateConfigurationError("E1 integrated profile must not claim enabled compression")
-    if profile.deep_memory is not NativePostWriteBehavior.UNSUPPORTED:
-        raise SubstrateConfigurationError("E1 integrated profile must not claim deep-memory export")
+    if configuration.retention_binding is None:
+        if profile.compression is not NativePostWriteBehavior.UNSUPPORTED:
+            raise SubstrateConfigurationError("E1 integrated profile must not claim enabled compression")
+        if profile.deep_memory is not NativePostWriteBehavior.UNSUPPORTED:
+            raise SubstrateConfigurationError("E1 integrated profile must not claim deep-memory export")
     if configuration.derived_runtime_template is not None:
         raise SubstrateConfigurationError("E1 integrated shared profile must not bind a source-scope derived runtime")
     if any((
@@ -1829,7 +1921,7 @@ def _validate_shared_integrated_configuration(
         raise SubstrateConfigurationError(
             "E1 integrated shared profile cannot claim private-only post-write capabilities"
         )
-    if configuration.deep_memory_required:
+    if configuration.deep_memory_required and configuration.retention_binding is None:
         raise SubstrateConfigurationError("E1 integrated shared profile must not claim private deep memory")
     if any((
         configuration.shared_bridge_suggestions_required,
@@ -1850,7 +1942,7 @@ def _validate_shared_integrated_configuration(
     enabled = getattr(owner, "_compress_enable", None)
     if type(enabled) is not bool:
         raise SubstrateConfigurationError("E1 integrated profile requires a boolean owner._compress_enable")
-    if enabled:
+    if enabled and configuration.retention_binding is None:
         raise SubstrateConfigurationError(
             "E1 integrated profile requires TORMENT_COMPRESS_ENABLE=false before effects"
         )
@@ -2074,3 +2166,22 @@ __all__ = [
     "NativeSharedTriggerMoodDriftBinding",
     "prepare_native_fabric_post_write_adapter",
 ]
+
+
+def _validate_retention_binding(capability,configuration):
+    binding=configuration.retention_binding
+    if binding is None or getattr(capability,'retention_contract',None)!=RETENTION_CONTRACT:
+        raise SubstrateConfigurationError("retention requires the admitted production contract")
+    if binding.private_scope not in capability.routing_scopes:
+        raise SubstrateConfigurationError("retention target is not an admitted private scope")
+    if configuration.routing_scope.runtime_scope.scope_kind=='PRIVATE_AGENT':
+        if binding.private_scope!=configuration.routing_scope:
+            raise SubstrateConfigurationError("private retention scope differs")
+    else:
+        mood=configuration.shared_mood_drift_binding
+        if not configuration.shared_integrated_default_required or mood is None or binding.private_scope!=mood.target_scope:
+            raise SubstrateConfigurationError("shared retention requires its admitted private target")
+    _require_qualified(configuration.profile.compression,'native compression')
+    _require_qualified(configuration.profile.deep_memory,'native deep memory')
+    if not configuration.deep_memory_required or getattr(configuration.external.owner,'_compress_enable',None) is not True:
+        raise SubstrateConfigurationError("retention selection and effective owner disagree")

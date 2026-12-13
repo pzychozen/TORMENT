@@ -7,6 +7,7 @@ from a running TORMENT server, then formats it for the base model prompt.
 
 import os
 import logging
+import uuid
 from typing import Any, Optional
 
 import requests
@@ -95,13 +96,14 @@ class MemoryBridge:
             return {"blocks": [], "character_context": {}}
 
     # ── ingest ──────────────────────────────────────────────────────
-    def ingest(self, text: str, *, step: Optional[int] = None) -> dict[str, Any]:
+    def ingest(self, text: str, *, step: Optional[int] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Ingest new text into TORMENT memory via the Spine."""
         payload: dict[str, Any] = {
             "workspace_id": self.workspace_id,
             "agent_id": self.agent_id,
             "operation": "ingest",
             "payload": {"text": text},
+            "idempotency_key": idempotency_key or 'voice-'+uuid.uuid4().hex,
         }
         if step is not None:
             payload["payload"]["step"] = step

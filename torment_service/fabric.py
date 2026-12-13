@@ -653,6 +653,7 @@ class Workspace:
                 data_dir=data_dir, workspace_id=workspace_id, domain_id=d,
                 shard_reader=self.shared_graphs[d]._shard_reader if d in self.shared_graphs else None,
                 entity_payload_fn=lambda eid, _d=d: self._entity_payload_for_motif(eid, _d),
+                qualified_members=True,
             ) for d in self.domains
         }
         self.router = DomainRouter(self.motif_regs, embed_dim=int(self.embed_dim))
@@ -791,6 +792,7 @@ class Workspace:
             data_dir=self.data_dir, workspace_id=self.workspace_id, domain_id=domain_id,
             shard_reader=self.shared_graphs[domain_id]._shard_reader,
             entity_payload_fn=lambda eid, _d=domain_id: self._entity_payload_for_motif(eid, _d),
+            qualified_members=True,
         )
         self.proposals[domain_id] = ProposalRegistry(data_dir=self.data_dir, workspace_id=self.workspace_id, domain_id=domain_id)
         self.conflicts[domain_id] = ConflictRegistry(data_dir=self.data_dir, workspace_id=self.workspace_id, domain_id=domain_id)
@@ -1137,6 +1139,10 @@ class TormentFabric:
         # another agent's same-band query/trace scoring inside a shared fabric
         # instance. In-memory only; not persisted, not authoritative, not exposed.
         self._srg_last_ingest_band_by_agent: Dict[Tuple[str, str], int] = {}
+        # Authored configuration is separate from stable character definitions.
+        # Nornweave binds its verified export; standalone owners read their
+        # explicitly imported per-agent selection.
+        self._srg_character_modes: Dict[Tuple[str, str], list] = {}
 
         # Hivemind collective resonance (opt-in) — disabled by default
         self._hivemind_enable = str(os.environ.get("TORMENT_HIVEMIND_ENABLE", "0")).strip().lower() in ("1", "true", "yes", "on")
@@ -1214,6 +1220,15 @@ class TormentFabric:
         fence = self._legacy_materialization_fence
         if fence is not None:
             fence(primitive)
+
+    def configure_srg_character_modes(self, workspace_id, agent_id, modes):
+        """Bind verified startup selections for this owner; keep identity intact."""
+        from .srg_character_modes import validate_modes
+        value = validate_modes(modes)
+        key = (workspace_id, agent_id)
+        if key in self._srg_character_modes and self._srg_character_modes[key] != value:
+            raise ValueError("SRG character configuration changed on a live owner; reopen it")
+        self._srg_character_modes[key] = value
 
     def get_srg_relational_signal(
         self, workspace_id: str, agent_id: str,
@@ -2771,7 +2786,7 @@ class TormentFabric:
                 self._log.debug("Mutex release failed: %s", e)
 
 
-    def create_agent(self, workspace_id: str, agent_id: str, seed: Optional[Dict[str, Any]] = None) -> AgentIdentity:
+    def create_agent(self, workspace_id: str, agent_id: str, seed: Optional[Dict[str, Any]] = None, *, initial_overlay: Optional[Dict[str, float]] = None) -> AgentIdentity:
         self._require_legacy_materialization_permitted("create_agent")
         _validate_path_component(agent_id, "agent_id")
         # IdentityStore.load derives a validated path with mkdir=False, so this
@@ -2837,7 +2852,7 @@ class TormentFabric:
                             if owner_agent_id:
                                 detail += f", owner_agent_id={owner_agent_id!r}"
                             raise HTTPException(status_code=409, detail=detail)
-                ident = self.ident_store.create(workspace_id, agent_id, seed=effective_seed)
+                ident = self.ident_store.create(workspace_id, agent_id, seed=effective_seed, initial_overlay=initial_overlay)
             # init role profile (character continuity guidance)
             try:
                 _ = self.role_store.load(workspace_id, agent_id)
@@ -2907,6 +2922,11 @@ class TormentFabric:
                                 character_name=_char_name,
                                 seed_text=seed_text,
                                 owner_agent_id=agent_id,
+                                **{key: ident.seed[key] for key in (
+                                    "drift_window_steps", "drift_correction_threshold", "drift_gravity_strength",
+                                    "core_half_life", "relational_half_life", "situational_half_life",
+                                    "core_weight", "derived_weight", "relational_weight", "situational_weight", "version",
+                                ) if key in ident.seed},
                             )
                         if not char_seed.seed_motif_id:
                             # Determine domain (first available or "default")
@@ -2915,7 +2935,7 @@ class TormentFabric:
                             if mreg is not None:
                                 char_seed = plant_seed(
                                     graph=self.private_graphs[ak],
-                                    motif_registry=mreg,
+                                    motif_registry=mreg.for_source_graph(self.private_graphs[ak]),
                                     coherence_field=None,
                                     embedder=self.kernel.embedder,
                                     seed=char_seed,
@@ -3127,6 +3147,7 @@ class TormentFabric:
         event_id: str,
         *,
         echo_strength_override: Optional[float] = None,
+        _echo_delivery=None,
     ) -> Dict[str, Any]:
         """Re-ingest a convergence event as a low-amplitude echo into a target agent.
 
@@ -3161,22 +3182,34 @@ class TormentFabric:
 
         # Ensure target agent exists
         try:
-            self.create_agent(workspace_id, target_agent_id)
+            (self.create_agent if _echo_delivery is None else _echo_delivery.ensure_target)(workspace_id, target_agent_id)
         except Exception as e:
             return {"eligible": False, "reason": f"Cannot initialize agent: {e}"}
 
         # Build policy engine
         from .collective_policy import CollectivePolicy
 
+        from .collective_policy import (
+            DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_RATE_LIMIT_MAX,
+            DEFAULT_DRIFT_BUDGET, DEFAULT_ECHO_STRENGTH,
+        )
+        # Creator selections configure existing policy parameters; defaults and
+        # the policy's existing echo cap remain unchanged.
         policy = CollectivePolicy(
             data_dir=self.data_dir,
             workspace_id=workspace_id,
+            confidence_threshold=float(os.environ.get("TORMENT_COLLECTIVE_CONFIDENCE_THRESHOLD", DEFAULT_CONFIDENCE_THRESHOLD)),
+            rate_limit_max=int(os.environ.get("TORMENT_COLLECTIVE_RATE_LIMIT_MAX", DEFAULT_RATE_LIMIT_MAX)),
+            drift_budget=float(os.environ.get("TORMENT_COLLECTIVE_DRIFT_BUDGET", DEFAULT_DRIFT_BUDGET)),
+            echo_strength=float(os.environ.get("TORMENT_COLLECTIVE_ECHO_STRENGTH", DEFAULT_ECHO_STRENGTH)),
         )
 
         # Load agent's character state for drift info
         current_drift_score = 0.0
         drift_direction = "stable"
         agent_seed_motif_id = None
+        from .motif_options import for_owner
+        motif_participation = for_owner(self, workspace_id, target_agent_id).memory
         try:
             cstate = self.character_store.load_state(workspace_id, target_agent_id)
             if cstate:
@@ -3186,10 +3219,14 @@ class TormentFabric:
                 seed_id = str(cstate.seed_id or "")
                 if seed_id:
                     cseed = self.character_store.load_seed(workspace_id, seed_id)
-                    if cseed:
+                    if cseed and motif_participation:
                         agent_seed_motif_id = cseed.seed_motif_id
         except Exception as e:
             self._log.debug("Failed to load character seed for agent_id=%s: %s", target_agent_id, e)
+        if not motif_participation and _echo_delivery is not None and self._character_enable:
+            observed = _echo_delivery.runtime.measure_character_drift(workspace_id, target_agent_id)
+            current_drift_score = float(observed['drift_score'])
+            drift_direction = str(observed['drift_direction'])
 
         # Determine target domain
         target_domain = event_dict.get("domain_id", "")
@@ -3244,7 +3281,10 @@ class TormentFabric:
         # Ingest the echo as a low-amplitude memory.
         # skip_packet_emission=True is the PRIMARY guard against the echo-
         # packet-leak invariant violation: echoes must never emit packets.
-        ingest_result = self.ingest(
+        if _echo_delivery is not None:
+            _echo_delivery.freeze(event=event_dict,source_agents=source_agents,strength=echo_strength,
+                text=echo_summary,domain_id=target_domain,provenance=_echo_prov,reason=result.reason)
+        ingest_result = (self.ingest if _echo_delivery is None else _echo_delivery.ingest)(
             workspace_id=workspace_id,
             agent_id=target_agent_id,
             text=echo_summary,
@@ -3265,31 +3305,35 @@ class TormentFabric:
             _patch_ok = False
             _patch_error = None
             try:
-                graph = self.private_graphs.get(self._agent_key(workspace_id, target_agent_id))
-                if graph:
-                    ent = graph.entities.get(int(echo_eid))
-                    if ent is not None:
-                        # Collective metadata
-                        ent.payload["source_event_id"] = event_id
-                        ent.payload["source_agents"] = source_agents
-
-                        # Reduce strength to echo level
-                        ent.payload["strength"] = float(echo_strength)
-
-                        # Apply terminal governance: double-block
-                        from .governance import update_governance
-                        update_governance(ent.payload, {
-                            "collective_reingest_blocked": True,
-                            "collective_export_blocked": True,
-                        }, actor="collective_policy", source="reingest")
-
-                        # Flush the patched entity to disk
-                        graph.flush_node(int(echo_eid))
-                        _patch_ok = True
-                    else:
-                        _patch_error = f"Entity eid={echo_eid} not found after ingest"
+                if _echo_delivery is not None:
+                    _echo_delivery.patch(int(echo_eid))
+                    _patch_ok = True
                 else:
-                    _patch_error = f"Graph not found for agent {target_agent_id}"
+                    graph = self.private_graphs.get(self._agent_key(workspace_id, target_agent_id))
+                    if graph:
+                        ent = graph.entities.get(int(echo_eid))
+                        if ent is not None:
+                            # Collective metadata
+                            ent.payload["source_event_id"] = event_id
+                            ent.payload["source_agents"] = source_agents
+
+                            # Reduce strength to echo level
+                            ent.payload["strength"] = float(echo_strength)
+
+                            # Apply terminal governance: double-block
+                            from .governance import update_governance
+                            update_governance(ent.payload, {
+                                "collective_reingest_blocked": True,
+                                "collective_export_blocked": True,
+                            }, actor="collective_policy", source="reingest")
+
+                            # Flush the patched entity to disk
+                            graph.flush_node(int(echo_eid))
+                            _patch_ok = True
+                        else:
+                            _patch_error = f"Entity eid={echo_eid} not found after ingest"
+                    else:
+                        _patch_error = f"Graph not found for agent {target_agent_id}"
             except Exception as e:
                 _patch_error = f"Exception during echo governance patch: {e}"
 
@@ -3309,7 +3353,7 @@ class TormentFabric:
         # Record the reingest in the tracker (for dedup + rate limiting)
         policy.record_reingest(target_agent_id, event_id)
 
-        return {
+        response = {
             "eligible": True,
             "echo_eid": echo_eid,
             "echo_strength": echo_strength,
@@ -3318,6 +3362,9 @@ class TormentFabric:
             "source_agents": source_agents,
             "reason": result.reason,
         }
+        if _echo_delivery is not None:
+            _echo_delivery.finish(response)
+        return response
 
     def ingest(
         self,
@@ -3479,8 +3526,18 @@ class TormentFabric:
             raise RuntimeError(
                 f"KernelRuntimeContext missing for active agent {ak!r}"
             )
+        from .motif_options import for_owner
+        _motif_options = for_owner(self, workspace_id, agent_id)
+        # Validate selected mode configuration before advancing the kernel.
+        _srg_modes = []
+        if self._srg_enable:
+            from .srg_character_modes import load_modes
+            _srg_modes = self._srg_character_modes.get((workspace_id, agent_id))
+            if _srg_modes is None:
+                _srg_modes = load_modes(self.data_dir, workspace_id, agent_id)
         # process kernel (text only used for gating signals)
         state, signals, debug = self.kernel.process(state, text, runtime_ctx)
+        debug = dict(debug, motif_options=_motif_options.payload())
         self.agent_states[ak] = state
 
         summary = supplied_summary or debug.get("summary") or (text.strip()[:240] + ("…" if len(text.strip()) > 240 else ""))
@@ -3505,13 +3562,14 @@ class TormentFabric:
         _srg_dict = None
         if self._srg_enable:
             from .srg_engine import build_memory_srg, detect_character_mode, relational_amplitude
-            _srg_char_mode = detect_character_mode(text)
+            _srg_char_mode = detect_character_mode(text, _srg_modes)
             _srg_state = build_memory_srg(
                 strength=float(signals.strength),
                 coherence=float(debug.get("coherence", 0.5)),
                 phase_duration=int(_pt_durations.get("phase_duration_steps", 0)),
                 content_hash=hash(summary) & 0xFFFFFFFF,
                 character_mode=_srg_char_mode,
+                character_bands={mode["name"]: mode["band"] for mode in _srg_modes},
                 is_seed=False,
             )
             _srg_dict = _srg_state.to_dict()
@@ -3537,12 +3595,15 @@ class TormentFabric:
         # This is an existing external-owner precommit effect.  Native public
         # preparation invokes this same Fabric owner before its storage choice;
         # the role model remains in RoleStore rather than moving into SQLite.
-        try:
-            _rp = self.role_store.load(workspace_id, agent_id)
-            _rp = self.role_store.update_from_text(_rp, summary)
-            self.role_store.save(_rp)
-        except Exception as _role_exc:
-            log.debug("Role inference update failed: %s", _role_exc)
+        # The existing option governs new inference, not deletion of learned
+        # scores or reinterpretation of an already PREPARED role decision.
+        if str(os.getenv("TORMENT_ROLE_ENABLE", "1")).strip().lower() in ("1", "true", "yes", "on"):
+            try:
+                _rp = self.role_store.load(workspace_id, agent_id)
+                _rp = self.role_store.update_from_text(_rp, summary)
+                self.role_store.save(_rp)
+            except Exception as _role_exc:
+                log.debug("Role inference update failed: %s", _role_exc)
 
         # Character continuity (v1.11): lightweight affect tagging.
         # This is a guidance signal only; it must not dominate or rewrite persona.
@@ -3587,7 +3648,8 @@ class TormentFabric:
             )
 
         # route domain if relevant (for shared proposals and for motif tracking)
-        dom_scores = ws.router.rank_domains(emb, top_k=2)
+        dom_scores = (ws.router.rank_domains(emb, top_k=2) if _motif_options.memory else
+            [DomainScore(domain_id=d, score=0.0) for d in ws.shared_graphs][:2])
         routed = [d.domain_id for d in dom_scores]
         chosen_domain = domain_id or (routed[0] if routed else "research")
 
@@ -3686,7 +3748,7 @@ class TormentFabric:
         _prior_symbol_trace: tuple[str, ...] = ()
         _prior_motif_id = ""
         _prior_tension = 0.0
-        if allow_write:
+        if allow_write and _motif_options.memory:
             try:
                 _prior_symbol_state = _load_symbol_state(self.data_dir, workspace_id, agent_id)
                 _prior_symbol = str(_prior_symbol_state.get("last_symbol", "") or "")
@@ -3703,6 +3765,27 @@ class TormentFabric:
         # retains that storage implementation unchanged; this immutable carrier
         # is the narrow hand-off R2 will use once durable pre-cognition retry
         # recovery exists.  Its caller key is never written to legacy memory.
+        # R11: snapshot the original external inputs after the role update,
+        # before PREPARED publication. Recovery must not reread later state.
+        # Legacy retains its original post-write lookup sites and ordering.
+        _derived_role_multiplier = None
+        _derived_seed_eids = None
+        if _prepare_only and scope == "private":
+            _derived_role_multiplier = {}
+            _derived_seed_eids = ()
+            try:
+                _roles = self.role_store.load(workspace_id, agent_id)
+                _derived_role_multiplier = role_multipliers(dominant_role(_roles))
+            except Exception as exc:
+                self._log.debug("Derived role input lookup skipped: %s", exc)
+            try:
+                _cstate = self.character_store.load_state(workspace_id, agent_id)
+                if _cstate and _cstate.seed_id:
+                    _cseed = self.character_store.load_seed(workspace_id, _cstate.seed_id)
+                    if _cseed:
+                        _derived_seed_eids = tuple(int(e) for e in (_cseed.seed_eids or []))
+            except Exception as exc:
+                self._log.debug("Derived seed-overlap input lookup skipped: %s", exc)
         prepared_ingest = PreparedFabricIngest(
             workspace_id=workspace_id,
             agent_id=agent_id,
@@ -3752,6 +3835,8 @@ class TormentFabric:
             survival_steps=survival,
             tearing_risk=tear,
             half_life_multiplier=hl_mult,
+            derived_role_multiplier=_derived_role_multiplier,
+            derived_seed_eids=_derived_seed_eids,
         )
         if _prepare_only:
             # Private direct-use seam for B5-A4R2.  The public legacy path
@@ -3951,6 +4036,7 @@ class TormentFabric:
                     agent_id=agent_id,
                     summary=summary,
                     attach_threshold=float(0.62 + 0.2 * ident.overlay.get("motif_sensitivity", 0.7)),
+                    source_graph=graph,
                 )
                 motif_ids = list(motif_mutation.affected_runtime_ids)
                 created_motif = motif_mutation.created_runtime_id
@@ -4110,7 +4196,7 @@ class TormentFabric:
             srg_runtime=LegacySRGTransientRuntime(graph),
             embedding_dimension=int(ws.embed_dim),
             identity=ident,
-            motif_registry=legacy_registry,
+            motif_registry=(legacy_registry.for_source_graph(graph) if legacy_registry is not None else None),
             motif_runtime=motif_runtime,
             model_state=state,
             kernel_context=runtime_ctx,
@@ -4290,7 +4376,9 @@ class TormentFabric:
         values: List[Dict[str, Any]] = []
         for hit in hits:
             value = hit.as_legacy_hit()
-            if native:
+            if native or (getattr(read_model, "source_qualified_memberships", False) and hit.motif_ids):
+                # Current qualified legacy source references also own their
+                # membership; never replace those with query-vector inference.
                 # A2 membership is current native relationship truth.  Legacy
                 # graph payloads already carry the compatibility list, so do
                 # not rewrite them and thereby perturb public legacy behavior.
@@ -4607,6 +4695,15 @@ class TormentFabric:
                     _wrapper.to_dict()["authority_status"]
                 )
 
+                # Q1/FILTER-A: the current qualified source owns governance.
+                # The deep record and its affect snapshot remain historical
+                # retrieval evidence; do not persist flags into the derivative
+                # or change its non-authoritative marker.
+                from .governance import resolve_governance
+                _source = (_pg_entities[_eid] if _eid in _pg_entities
+                           else _pg_entities[str(_eid)])
+                _hit_dict["governance"] = resolve_governance(_source.payload).to_dict()
+
                 # Q3-D1-S4b: surface the preserved source affect-attribution
                 # snapshot onto the runtime echo — the same object that carries
                 # the Q1 authority markers — so a reader sees the original
@@ -4756,6 +4853,7 @@ class TormentFabric:
         _native_workspace_view: Any | None = None,
         _native_identity: AgentIdentity | None = None,
         _native_public: bool = False,
+        _native_character_observation: Any | None = None,
     ) -> Dict[str, Any]:
         ak = self._agent_key(workspace_id, agent_id)
         native_read_disposition = bool(
@@ -4802,11 +4900,12 @@ class TormentFabric:
             preferred_private_domain=domain_id,
         )
         native_qualification = native_read_disposition
-        if native_qualification and self._compress_enable:
-            # A3 deliberately has no native deep lane.  Refuse the profile
-            # rather than silently mixing native core candidates with legacy
-            # deep-memory retrieval.
+        native_deep_enabled = native_qualification and bool(getattr(read_model,"native_deep_enabled",False))
+        if native_qualification and self._compress_enable and not native_deep_enabled:
+            # Original native profiles still cannot use the legacy deep store.
             raise ValueError("qualified native query does not support enabled deep retrieval")
+        if native_deep_enabled and not self._compress_enable:
+            raise NativeQueryReadRefused("selected compression differs from admitted retention profile")
         with span("query.embedding"):
             qemb = self.kernel.embedder.embed(query_text)
         if int(np.asarray(qemb).reshape(-1).shape[0]) != int(ws.embed_dim):
@@ -4814,13 +4913,15 @@ class TormentFabric:
                 status_code=409,
                 detail=f"Embedding dimension mismatch; workspace '{workspace_id}' locked to {ws.embed_dim} but query embedder returned {int(np.asarray(qemb).reshape(-1).shape[0])}.",
             )
+        from .motif_options import for_owner
+        _motifs_enabled = for_owner(self, workspace_id, agent_id).memory
         dom_scores = self._rank_domains_from_read_model(
             qemb,
             read_model=read_model,
             domain_order=tuple(ws.shared_graphs),
             expected_dimension=int(ws.embed_dim),
             top_k=2,
-        )
+        ) if _motifs_enabled else [DomainScore(domain_id=d, score=0.0) for d in ws.shared_graphs][:2]
         domains = [d.domain_id for d in dom_scores]
         if domain_id:
             domains = [domain_id] + [d for d in domains if d != domain_id]
@@ -4850,7 +4951,7 @@ class TormentFabric:
         shared_hits, bridge_peek_domains = self._query_shared_lane(
             ws, workspace_id, query_text, top_k=_relational_k, domains=domains,
             read_model=read_model,
-            peek_bridges=peek_bridges, peek_top_k=max(2, top_k // 2),
+            peek_bridges=peek_bridges and _motifs_enabled, peek_top_k=max(2, top_k // 2),
         )
 
         # --- Canonical current step (v2.4.x) ---
@@ -4862,10 +4963,14 @@ class TormentFabric:
         _remaining = max(0, top_k - len(private_hits) - len(shared_hits))
         _deep_budget = min(_deep_k, _remaining) if _deep_key_present else _remaining
 
-        deep_hits = [] if native_qualification else self._query_deep_lane(
-            ak, workspace_id, agent_id, qemb,
-            top_k=_deep_budget, canonical_step=_canonical_step,
-        )
+        if native_deep_enabled:
+            deep_hits = read_model.query_native_deep(workspace_id=workspace_id,agent_id=agent_id,
+                embedding=qemb,top_k=_deep_budget,canonical_step=_canonical_step)
+        else:
+            deep_hits = [] if native_qualification else self._query_deep_lane(
+                ak, workspace_id, agent_id, qemb,
+                top_k=_deep_budget, canonical_step=_canonical_step,
+            )
 
         # merge and rescore with motif alignment if available
         # NOTE (v2.4.4): deep_hits are now a separate lane instead of
@@ -4901,18 +5006,21 @@ class TormentFabric:
         all_hits = [h for h in all_hits
                     if h.get("memory_class") not in _NON_DEFAULT_CLASSES]
         rescored = []
+        # R10: retain qualified writeback bindings privately until final selection.
+        # FILTER-A preserves these hit objects; no carrier enters public results.
+        _srg_active_sources = {}
         # FILTER-A (Commit γ): defensive init so the return dict never references
         # an unbound variable if future branch edits skip the filter call.
         # Populated by filter_llm_facing() after top-k selection below.
         _filter_excluded: List[Dict[str, Any]] = []
         active_motifs = {}
         for d in domains:
-            active_motifs[d] = read_model.active_motifs(d, top_k=6)
+            active_motifs[d] = read_model.active_motifs(d, top_k=6) if _motifs_enabled else []
 
         # Preserve domain ownership of motif geometry.  Runtime motif IDs are
         # compatibility identifiers within a domain, not global identifiers.
         motif_centroids: Dict[_QueryMotifIdentity, np.ndarray] = {}
-        for d in domains:
+        for d in (domains if _motifs_enabled else ()):
             for qualified_motif in read_model.domain_geometry(d).motifs:
                 m = qualified_motif.geometry
                 motif_centroids[_QueryMotifIdentity(
@@ -5050,7 +5158,7 @@ class TormentFabric:
             strength = float(h.get("strength", 0.5))
             ts = int(h.get("created_ts", now_ts))
             recency_days = max(0.0, (now_ts - ts) / 86400.0)
-            motifs = h.get("motifs") or []
+            motifs = (h.get("motifs") or []) if _motifs_enabled else []
             motif_identities: List[_QueryMotifIdentity] = []
             if not motifs and motif_centroids:
                 # infer best motif by similarity
@@ -5064,6 +5172,8 @@ class TormentFabric:
                 if best_identity is not None and best_ms >= 0.55:
                     motifs = [best_identity.motif_id]
                     motif_identities = [best_identity]
+            elif getattr(read_model, "source_qualified_memberships", False) and isinstance(_qualified_hit, QualifiedQueryHit):
+                motif_identities = list(_qualified_hit.motif_memberships)
             elif motifs:
                 for mid in motifs:
                     identity = _qualified_query_motif_identity(
@@ -5108,7 +5218,8 @@ class TormentFabric:
 
             # All continuity bonuses via shared helper (self-thread, self-anchor,
             # thread-window, affect, mood-drift, mood-spiral)
-            _cont = compute_continuity_bonuses(h, _cont_ctx, is_tool_result=_h_is_tool_result)
+            _cont = compute_continuity_bonuses(h, _cont_ctx, is_tool_result=_h_is_tool_result,
+                motif_memory_enabled=_motifs_enabled)
             type_bonus += _cont.total
             if _bon is not None:
                 _bon["self_thread"] += _cont.self_thread_bonus
@@ -5134,7 +5245,7 @@ class TormentFabric:
                     _reinforce_boost = 0.04
                 final += _reinforce_boost * math.log(1 + _rc)
 
-            # SRG scoring bonuses + breathing evolution (Phase 3)
+            # SRG scoring bonuses (breathing follows final active selection below)
             # Observability: track the per-hit SRG multipliers (default 1.0) so
             # query(explain=True) can mirror trace()'s SRG decomposition. The
             # `final *=` math is unchanged — the same literal multipliers are
@@ -5187,34 +5298,6 @@ class TormentFabric:
                     if _srg_score_src.get("heartbeat_class") == "A":
                         _srg_heartbeat = 1.03
                         final *= _srg_heartbeat
-
-                # Breathing evolution / writeback stays gated on the ORIGINAL
-                # nested payload source ONLY. This slice fixes scoring/explain
-                # source parity but does NOT newly activate breathing/writeback
-                # for flattened top-level hits — writeback remains HOLD.
-                _srg_writeback_src = (h.get("payload") or {}).get("srg")
-                if _srg_writeback_src:
-                    _hit_eid = h.get("eid")
-                    # Breathing evolution: retrieved memories are "active" → evolve
-                    try:
-                        from .srg_engine import SRGMemoryState as _SMS, evolve_breathing as _evolve
-                        _srg_evolution_src = _srg_writeback_src
-                        if native_qualification and _native_effective_srg is not None:
-                            _srg_evolution_src = _native_effective_srg
-                        _srg_live = _SMS.from_dict(_srg_evolution_src)
-                        _evolve(_srg_live)
-                        # Write back evolved state only to the graph that
-                        # produced this hit.  Raw EIDs are graph-local.
-                        if native_qualification and isinstance(_qualified_hit, QualifiedQueryHit):
-                            read_model.replace_srg_state(_qualified_hit, _srg_live.to_dict())  # type: ignore[attr-defined]
-                        else:
-                            _hit_ent = self._resolve_srg_writeback_target(
-                                ws, workspace_id, agent_id, h
-                            )
-                            if _hit_ent is not None:
-                                _hit_ent.payload["srg"] = _srg_live.to_dict()
-                    except Exception as e:
-                        self._log.debug("failed to write srg payload to entity eid=%s: %s", _hit_eid, e)
 
             # Phase D3: collective-provenance retrieval discount
             # Uses shared helper from scoring.py (centralised contract).
@@ -5274,6 +5357,10 @@ class TormentFabric:
                 _lane_applied = True
 
             hh = dict(h)
+            if not _motifs_enabled:
+                from .motif_options import is_motif_anchor
+                if is_motif_anchor(h):
+                    hh['motif_participation'] = False
             # A2 structural identity is strictly an orchestration carrier.
             # Never let it cross the existing public query-result boundary.
             hh.pop(self._query_read_hit_key(), None)
@@ -5345,6 +5432,21 @@ class TormentFabric:
                     "lane_weight": _lane_w,
                     "lane_weight_applied": _lane_applied,
                 }
+            if self._srg_enable:
+                # Preserve the historical nested compatibility source where present;
+                # ordinary flattened hits now use their own SRG state as well.
+                # Qualified native state always comes from its current source owner.
+                _srg_evolution_src = (_native_effective_srg if _native_effective_srg is not None
+                                      else (h.get("payload") or {}).get("srg") or h.get("srg"))
+                # Ordinary crystals have no breathing update, including no
+                # incidental payload reserialization. Retain the older nested
+                # compatibility writeback surface when explicitly supplied.
+                _ordinary_crystal = (not (h.get("payload") or {}).get("srg") and
+                                     _srg_evolution_src and
+                                     (_srg_evolution_src.get("is_crystal", False) or
+                                      _srg_evolution_src.get("heartbeat_class") == "crystal"))
+                if _srg_evolution_src and not _ordinary_crystal:
+                    _srg_active_sources[id(hh)] = (_qualified_hit, _srg_evolution_src)
             rescored.append(hh)
 
         rescored.sort(key=lambda x: x.get("final_score", 0.0), reverse=True)
@@ -5360,6 +5462,37 @@ class TormentFabric:
         _filtered = filter_llm_facing(rescored, surface=SURFACE_LLM_CONTEXT)
         rescored = _filtered["results"]
         _filter_excluded = _filtered["excluded"]
+
+        # Active-memory lifecycle: one breathing step per returned source, after
+        # unchanged ranking, top-k and eligibility. Dormant candidates and trace()
+        # do not evolve. This remains a process-local write, not a durable query.
+        _srg_evolved = set()
+        for hh in rescored:
+            _binding = _srg_active_sources.get(id(hh))
+            if _binding is None:
+                continue
+            _qualified_hit, _srg_evolution_src = _binding
+            try:
+                from .srg_engine import SRGMemoryState as _SMS, evolve_breathing as _evolve
+                _hit_ent = None
+                if native_qualification and isinstance(_qualified_hit, QualifiedQueryHit):
+                    _source_key = _qualified_hit.memory_identity
+                else:
+                    _hit_ent = self._resolve_srg_writeback_target(ws, workspace_id, agent_id, hh)
+                    if _hit_ent is None:
+                        continue
+                    _source_key = id(_hit_ent)
+                if _source_key in _srg_evolved:
+                    continue
+                _srg_live = _SMS.from_dict(_srg_evolution_src)
+                _evolve(_srg_live)
+                if native_qualification and isinstance(_qualified_hit, QualifiedQueryHit):
+                    read_model.replace_srg_state(_qualified_hit, _srg_live.to_dict())  # type: ignore[attr-defined]
+                else:
+                    _hit_ent.payload["srg"] = _srg_live.to_dict()
+                _srg_evolved.add(_source_key)
+            except Exception as e:
+                self._log.debug("failed to write srg payload to entity eid=%s: %s", hh.get("eid"), e)
 
         continuity_dbg: Optional[Dict[str, Any]] = None
         if _cd_enable:
@@ -5429,7 +5562,7 @@ class TormentFabric:
                 if "_bonus_components" in hh:
                     hh.pop("_bonus_components", None)
 
-        bridges = ws.bridges.relevant_to_domains(domains + bridge_peek_domains, top_k=8)
+        bridges = ws.bridges.relevant_to_domains(domains + bridge_peek_domains, top_k=8) if _motifs_enabled else []
 
         dominant = dominant_thread(active_motifs)
 
@@ -5440,15 +5573,17 @@ class TormentFabric:
                 _seed_id = str(ident.seed.get("seed_id", "") or "").strip()
                 if _seed_id:
                     _cseed = self.character_store.load_seed(workspace_id, _seed_id)
-                    if _cseed and _cseed.seed_motif_id:
+                    if _cseed and (_cseed.seed_motif_id or (_native_public and _cseed.seed_eids)):
                         _cstate = self.character_store.load_state(workspace_id, agent_id)
                         _drift_info = None
-                        if _cstate:
+                        if not _motifs_enabled and _native_character_observation is not None:
+                            _drift_info = _native_character_observation()
+                        elif _cstate:
                             _drift_info = {
                                 "drift_score": _cstate.drift_score,
                                 "drift_direction": _cstate.drift_direction,
                                 "explanation": "",
-                                "seed_basin_role": _cstate.seed_basin_role,
+                                "seed_basin_role": _cstate.seed_basin_role if _motifs_enabled else None,
                                 "relational_count": _cstate.relational_count,
                             }
                         _char_ctx = assemble_character_context(
@@ -5457,6 +5592,7 @@ class TormentFabric:
                             agent_id=agent_id,
                             hits=rescored,
                             drift_info=_drift_info,
+                            motif_memory_enabled=_motifs_enabled,
                         )
             except Exception:
                 pass  # Character context is optional
@@ -7713,7 +7849,7 @@ class TormentFabric:
         first_mark_fault: str | None,
         _test_fail_after: Optional[str],
     ) -> None:
-        latest = registry.apply_events()
+        latest = registry.get_many(receipt.source_proposal_ids)
         marked = 0
         for proposal_id in receipt.source_proposal_ids:
             proposal = latest.get(proposal_id)
@@ -7993,10 +8129,7 @@ class TormentFabric:
         if domain_id not in ws.domains:
             raise ValueError("Unknown domain_id")
         reg = ws.proposals[domain_id]
-        latest = reg.apply_events()
-        items = [p for p in latest.values() if (status == "any" or p.status == status)]
-        items.sort(key=lambda p: p.created_ts, reverse=True)
-        items = items[:limit]
+        items = reg.list_status(status=status, limit=limit)
         return {
             "workspace_id": workspace_id,
             "domain_id": domain_id,
@@ -8079,7 +8212,7 @@ class TormentFabric:
         if domain_id not in ws.domains:
             raise ValueError("Unknown domain_id")
         registry = ws.proposals[domain_id]
-        latest = registry.apply_events()
+        latest = registry.get_many((proposal_id,))
         proposal = latest.get(proposal_id)
         if proposal is None:
             raise ValueError("Unknown proposal_id")
@@ -8225,7 +8358,7 @@ class TormentFabric:
         if domain_id not in ws.domains:
             raise ValueError("Unknown domain_id")
         reg = ws.proposals[domain_id]
-        latest = reg.apply_events()
+        latest = reg.get_many((proposal_id,))
         p = latest.get(proposal_id)
         if p is None:
             raise ValueError("Unknown proposal_id")
@@ -8381,14 +8514,17 @@ class TormentFabric:
         ak = self._agent_key(workspace_id, agent_id)
         self.create_agent(workspace_id, agent_id)
         qemb = self.kernel.embedder.embed(query_text)
-        dom_scores = ws.router.rank_domains(qemb, top_k=2)
+        from .motif_options import for_owner
+        _motifs_enabled = for_owner(self, workspace_id, agent_id).memory
+        dom_scores = (ws.router.rank_domains(qemb, top_k=2) if _motifs_enabled else
+                      [DomainScore(domain_id=d, score=0.0) for d in ws.shared_graphs][:2])
         domains = [d.domain_id for d in dom_scores]
         if domain_id:
             domains = [domain_id] + [d for d in domains if d != domain_id]
             domains = domains[:2]
 
         motif_centroids: Dict[_QueryMotifIdentity, np.ndarray] = {}
-        for d in domains:
+        for d in (domains if _motifs_enabled else ()):
             for m in ws.motif_regs.get(d, MotifRegistry(self.data_dir, workspace_id, d)).motifs.values():
                 motif_centroids[_QueryMotifIdentity(
                     workspace_id=str(workspace_id),
@@ -8519,7 +8655,8 @@ class TormentFabric:
 
             # All continuity bonuses via shared helper (self-thread, self-anchor,
             # thread-window, affect, mood-drift, mood-spiral)
-            _cont = compute_continuity_bonuses(hit, _trace_cont_ctx, is_tool_result=_is_tool_result)
+            _cont = compute_continuity_bonuses(hit, _trace_cont_ctx, is_tool_result=_is_tool_result,
+                                              motif_memory_enabled=_motifs_enabled)
             type_bonus += _cont.total
 
             final = score_hit(sim=sim, strength=strength, recency_days=recency_days, motif_alignment=motif_alignment, contradiction_risk=contradiction_risk, type_bonus=type_bonus)

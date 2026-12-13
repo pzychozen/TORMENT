@@ -265,7 +265,7 @@ class NativeMemoryReinforcementService:
         ).fetchone()
         if prior is not None:
             stored = _intent_mapping(prior[1])
-            if stored.get("retry_contract") != _retry_contract(request):
+            if canonical_intent_text(stored.get("retry_contract")) != canonical_intent_text(_retry_contract(request)):
                 raise SubstrateIdempotencyConflict("idempotency intent differs")
             recovered = self._source_result_for_operation(prior[0])
             if recovered is None:

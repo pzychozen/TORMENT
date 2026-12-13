@@ -41,9 +41,10 @@ _OWNERS = ("root-profile-generation", "initial-root-membership-closure")
 
 def qualified_genesis_profile(intent: GenesisIntent) -> QualifiedDeploymentProfile:
     """Use the frozen production profile and I1 projections, without persistence."""
-    return QualifiedDeploymentProfile(**intent.payload()["profile_choice"],
+    from .native_retention_contract import deployment_profile_from_payload
+    return deployment_profile_from_payload(dict(intent.payload()["profile_choice"],
         admitted_scope_plan_digest=runtime_plan_digest(intent.runtime_plans),
-        external_owner_digest=payload_digest(intent.external_owner_projection()))
+        external_owner_digest=payload_digest(intent.external_owner_projection())))
 
 
 def _operation_key(intent, role, **facts):
@@ -282,11 +283,15 @@ def _verify_core(connection, intent, profile, records):
             objects[source.object_id.bytes] = (scope.runtime_scope.identity_namespace_id.bytes,
                 "LEGACY_CORE_NODE", scope.runtime_scope.semantic_scope_id.bytes)
             operations.add((namespace, runtime._source_key(seed.seed_id, source.concept_index)))
-            operations.add((namespace, runtime._motif_key(seed.seed_id, "DECISION:" + str(source.concept_index))))
+            if config.motif_memory_enabled:
+                operations.add((namespace, runtime._motif_key(seed.seed_id, "DECISION:" + str(source.concept_index))))
             operations.update((namespace, runtime._representation_key(stored, stage)) for stage in ("PENDING", "EXPECTATION", "READY"))
-        operations.add((namespace, runtime._motif_key(seed.seed_id, "SEED_BASIN_BOOST")))
+        if config.motif_memory_enabled:
+            operations.add((namespace, runtime._motif_key(seed.seed_id, "SEED_BASIN_BOOST")))
         catalog = runtime._motif_reader.list_runtime_motifs(motif_alias_namespace_id=scope.motif_alias_namespace_id,
             domain_id=config.domain_id, semantic_scope_id=scope.runtime_scope.semantic_scope_id)
+        if not config.motif_memory_enabled and catalog:
+            raise GenesisPreparationRefused('motifs-OFF Genesis contains unexpected motif objects')
         members = set()
         for motif in catalog:
             objects[motif.motif_object_id.bytes] = (scope.motif_identity_namespace_id.bytes,
@@ -295,11 +300,11 @@ def _verify_core(connection, intent, profile, records):
                 if member.member_object_id.bytes not in source_ids or member.member_semantic_scope_id != scope.runtime_scope.semantic_scope_id:
                     raise GenesisPreparationRefused("I5 Character motif contains a foreign source")
                 members.add(member.member_object_id.bytes)
-        if members != source_ids:
+        if members != (source_ids if config.motif_memory_enabled else set()):
             raise GenesisPreparationRefused("I5 Character motif membership closure is incomplete")
         # I4 motif split/advance operations can retain historical relationships.
         for rid, ns, kind in connection.execute("SELECT relationship_id,identity_namespace_id,relationship_kind FROM relationships"):
-            if kind == "MOTIF_MEMBERSHIP" and ns == scope.membership_identity_namespace_id.bytes:
+            if config.motif_memory_enabled and kind == "MOTIF_MEMBERSHIP" and ns == scope.membership_identity_namespace_id.bytes:
                 relationships[rid] = (ns, kind, scope.runtime_scope.semantic_scope_id.bytes)
     if set(connection.execute("SELECT idempotency_namespace_id,idempotency_key FROM operations")) != operations:
         raise GenesisPreparationRefused("I5 native operation closure contains missing or foreign effects")

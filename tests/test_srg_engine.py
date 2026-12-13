@@ -47,6 +47,15 @@ from torment_service.srg_engine import (
 )
 
 
+# R08: these historical recognizer examples now explicitly select their modes.
+# Every original expected result/assertion remains unchanged. Unconfigured and
+# ambiguous cases are covered by test_r08_modes.py.
+from torment_service.srg_character_modes import modes_from_selections
+EXPLICIT_EXAMPLE_MODES = modes_from_selections({
+    "schema": "torment.creator-selection/1",
+    "fields": {"srg-mode0": "playful", "srg-mode1": "protector", "srg-mode2": "self"},
+})
+
 # ============================================================================
 # Constants verification
 # ============================================================================
@@ -441,39 +450,39 @@ class TestCharacterModeDetection(unittest.TestCase):
 
     def test_playful(self):
         self.assertEqual(
-            detect_character_mode("She was playful and curious about the world"),
+            detect_character_mode("She was playful and curious about the world", character_modes=EXPLICIT_EXAMPLE_MODES),
             "playful",
         )
 
     def test_protector(self):
         self.assertEqual(
-            detect_character_mode("A fierce guardian with intensity in her eyes"),
+            detect_character_mode("A fierce guardian with intensity in her eyes", character_modes=EXPLICIT_EXAMPLE_MODES),
             "protector",
         )
 
     def test_self_identity(self):
         self.assertEqual(
-            detect_character_mode("The core bond between them was authentic"),
+            detect_character_mode("The core bond between them was authentic", character_modes=EXPLICIT_EXAMPLE_MODES),
             "self",
         )
 
     def test_no_clear_mode(self):
         """Generic text → empty string."""
         self.assertEqual(
-            detect_character_mode("Today is a nice sunny day"),
+            detect_character_mode("Today is a nice sunny day", character_modes=EXPLICIT_EXAMPLE_MODES),
             "",
         )
 
     def test_single_keyword_not_enough(self):
         """Need at least 2 keyword hits."""
         self.assertEqual(
-            detect_character_mode("She was playful today"),
+            detect_character_mode("She was playful today", character_modes=EXPLICIT_EXAMPLE_MODES),
             "",
         )
 
     def test_case_insensitive(self):
         self.assertEqual(
-            detect_character_mode("FIERCE PROTECTIVE instinct"),
+            detect_character_mode("FIERCE PROTECTIVE instinct", character_modes=EXPLICIT_EXAMPLE_MODES),
             "protector",
         )
 

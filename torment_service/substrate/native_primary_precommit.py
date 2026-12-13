@@ -163,7 +163,7 @@ class NativePrimaryPrecommitService:
         if (
             not isinstance(intent, dict)
             or intent.get("kind") != "NATIVE_PRIMARY_CANONICAL_COMMIT"
-            or intent.get("request") != _request_contract(request)
+            or canonical_intent_text(intent.get("request")) != canonical_intent_text(_request_contract(request))
         ):
             raise SubstrateIdempotencyConflict("primary precommit idempotency intent differs")
         result = self._objects._result(row[0])
@@ -176,12 +176,12 @@ class NativePrimaryPrecommitService:
             JOIN objects o ON o.object_id=a.object_id
             JOIN object_revisions r
               ON r.object_id=o.object_id
-             AND r.object_revision_id=o.current_revision_id
-             AND r.revision_ordinal=o.current_revision_ordinal
+             AND r.object_revision_id=?
             WHERE a.legacy_source_namespace_id=? AND a.alias_kind='EID'
               AND a.object_id=?
             """,
             (
+                native_id_to_bytes(result.revision_id),
                 native_id_to_bytes(request.legacy_source_namespace_id),
                 native_id_to_bytes(result.object_id),
             ),
@@ -300,7 +300,7 @@ class NativePrimaryPrecommitService:
         if (
             not isinstance(intent, dict)
             or intent.get("kind") != "NATIVE_PRIMARY_PRECOMMIT_RESERVE"
-            or intent.get("request") != _request_contract(request)
+            or canonical_intent_text(intent.get("request")) != canonical_intent_text(_request_contract(request))
         ):
             raise SubstrateIdempotencyConflict("primary precommit idempotency intent differs")
         reservation = self._reservation_for_operation(row[0], request)
@@ -449,6 +449,8 @@ class NativePrimaryPrecommitService:
         request: NativeMemoryMotifCompositionRequest,
         reservation: NativePrecommitMemoryReservation,
     ) -> NativePrecommitMemoryCommit | None:
+        # Recover the immutable operation output, never combine its revision ID
+        # with a later current revision's ordinal or provenance.
         result = self._objects._result(operation_id)
         if result is None:
             return None
@@ -457,11 +459,10 @@ class NativePrimaryPrecommitService:
             SELECT r.revision_ordinal,r.existence_state,r.provenance_id
             FROM objects o JOIN object_revisions r
               ON r.object_id=o.object_id
-             AND r.object_revision_id=o.current_revision_id
-             AND r.revision_ordinal=o.current_revision_ordinal
+             AND r.object_revision_id=?
             WHERE o.object_id=?
             """,
-            (native_id_to_bytes(result.object_id),),
+            (native_id_to_bytes(result.revision_id), native_id_to_bytes(result.object_id)),
         ).fetchone()
         if (
             row is None

@@ -21,6 +21,7 @@ import numpy as np
 from .collective_models import ResonancePacket, ConvergenceEvent
 from .embedding_store import _canonical_storage_root, _child_path
 from .pathing import safe_slug
+from .collective_publication import collective_publication_scope, publish_row, read_rows
 
 log = logging.getLogger("torment.collective_field")
 
@@ -34,6 +35,10 @@ def read_existing_collective_events(workspace_id: str, data_dir: str) -> List[Di
     in the existing field reader.
     """
     workspace_id = safe_slug(workspace_id, "workspace_id")
+    from .substrate.collective_sql import discover
+    backend = discover(data_dir, workspace_id)
+    if backend is not None:
+        return backend.rows('EVENT')
     canonical_data = _canonical_storage_root(data_dir)
     base = os.path.realpath(os.path.join(canonical_data, "workspaces", workspace_id, "collective"))
     if not base.startswith(canonical_data + os.sep):
@@ -71,6 +76,10 @@ class CollectiveField:
 
     def __init__(self, workspace_id: str, data_dir: str) -> None:
         self.workspace_id = safe_slug(workspace_id, "workspace_id")
+        # Instance configuration of the existing convergence comparison.
+        # With no explicit selection the historical class default is retained.
+        self.CONVERGENCE_SIM_THRESHOLD = float(os.environ.get(
+            "TORMENT_COLLECTIVE_CONVERGENCE_THRESHOLD", type(self).CONVERGENCE_SIM_THRESHOLD))
 
         # Canonical trust chain: data_dir → workspaces/<id>/collective
         canonical_data = _canonical_storage_root(data_dir)
@@ -92,6 +101,7 @@ class CollectiveField:
         # Deduplication: track recent convergence events to avoid spam
         # key: frozenset({agent1, agent2}) + domain -> last event timestamp
         self._event_cooldowns: Dict[str, int] = {}
+        self._native_publications = {}  # process-local original-operation live effects only
 
         # Load existing packets into cache on startup
         self._warm_cache()
@@ -110,30 +120,29 @@ class CollectiveField:
 
     def _append_jsonl(self, path: str, obj: Dict[str, Any]) -> None:
         """Append one JSON line to a file (thread-safe)."""
-        with self._lock:
-            with open(self._guard(path), "a", encoding="utf-8") as f:
-                f.write(json.dumps(obj, separators=(",", ":")) + "\n")
+        with collective_publication_scope(self._base):
+            backend = self._sql_backend()
+            if backend is not None:
+                backend.append('PACKET' if path == self._packets_path else 'EVENT', obj)
+                return
+            publish_row(self._guard(path), obj, guard=lambda:self._guard(path))
 
     def _read_jsonl(self, path: str) -> List[Dict[str, Any]]:
-        """Read all JSON lines from a file."""
-        guarded_path = self._guard(path)
-        if not os.path.exists(guarded_path):
-            return []
-        results = []
-        with open(guarded_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        results.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
-        return results
+        backend = self._sql_backend()
+        if backend is not None:
+            return backend.rows('PACKET' if path == self._packets_path else 'EVENT')
+        return read_rows(self._guard(path))
+
+    def _sql_backend(self):
+        from .substrate.collective_sql import discover
+        from pathlib import Path
+        return discover(Path(self._base).parents[2], self.workspace_id)
 
     def _warm_cache(self) -> None:
         """Load recent packets from disk into memory cache."""
         try:
-            rows = self._read_jsonl(self._packets_path)
+            backend = self._sql_backend()
+            rows = backend.rows('PACKET', limit=self._recent_max) if backend is not None else self._read_jsonl(self._packets_path)
             # Keep only the last _recent_max
             recent = rows[-self._recent_max:] if len(rows) > self._recent_max else rows
             self._recent_packets = [ResonancePacket.from_dict(r) for r in recent]
@@ -159,6 +168,10 @@ class CollectiveField:
         Returns:
             A ConvergenceEvent if convergence was detected, else None.
         """
+        with collective_publication_scope(self._base):
+            return self._append_packet_locked(packet, embedding)
+
+    def _append_packet_locked(self, packet, embedding):
         self._append_jsonl(self._packets_path, packet.to_dict())
         with self._lock:
             self._recent_packets.append(packet)
@@ -196,6 +209,9 @@ class CollectiveField:
 
     def all_packets(self, limit: int = 500) -> List[Dict[str, Any]]:
         """Read all packets from disk (not just cache). Expensive — use sparingly."""
+        backend = self._sql_backend()
+        if backend is not None and limit > 0:
+            return backend.rows('PACKET', limit=limit)
         rows = self._read_jsonl(self._packets_path)
         return rows[-limit:]
 
@@ -209,18 +225,25 @@ class CollectiveField:
 
     def recent_events(self, limit: int = 20) -> List[Dict[str, Any]]:
         """Return recent convergence events from disk."""
+        backend = self._sql_backend()
+        if backend is not None and limit > 0:
+            return backend.rows('EVENT', limit=limit)
         rows = self._read_jsonl(self._events_path)
         return rows[-limit:]
 
     def events_by_domain(self, domain_id: str, limit: int = 20) -> List[Dict[str, Any]]:
         """Return convergence events filtered by domain."""
+        backend = self._sql_backend()
+        if backend is not None and limit > 0:
+            return backend.rows('EVENT', limit=limit, domain=domain_id)
         rows = self._read_jsonl(self._events_path)
         filtered = [r for r in rows if r.get("domain_id") == domain_id]
         return filtered[-limit:]
 
     def get_event(self, event_id: str) -> Optional[Dict[str, Any]]:
         """Return a single convergence event by ID."""
-        rows = self._read_jsonl(self._events_path)
+        backend = self._sql_backend()
+        rows = backend.rows('EVENT', identity=event_id) if backend is not None else self._read_jsonl(self._events_path)
         for r in rows:
             if r.get("event_id") == event_id:
                 return r
@@ -273,18 +296,62 @@ class CollectiveField:
 
         Returns a ConvergenceEvent if detected, else None.
         """
+        with collective_publication_scope(self._base):
+            with self._lock:
+                candidates = list(self._recent_packets)
+                embeddings = dict(self._recent_embeddings)
+            event, cooldown = self._decide_convergence(
+                new_packet, new_embedding, candidates, embeddings, self._event_cooldowns)
+            if event is not None:
+                self.append_event(event)
+                self._event_cooldowns[cooldown[0]] = cooldown[1]
+            return event
+
+    def plan_packet(self, packet, embedding):
+        """Original detection on the prospective post-append/eviction cache."""
+        with self._lock:
+            candidates = (list(self._recent_packets) + [packet])[-self._recent_max:]
+            embeddings = dict(self._recent_embeddings)
+            allowed = {p.packet_id for p in candidates}
+            embeddings = {k: v for k, v in embeddings.items() if k in allowed}
+            if embedding is not None:
+                embeddings[packet.packet_id] = np.asarray(embedding, dtype=np.float32)
+        if embedding is None:
+            return None, None
+        return self._decide_convergence(packet, embedding, candidates, embeddings,
+                                        dict(self._event_cooldowns))
+
+    def apply_native_live(self, token, *, packet=False, cooldown=False):
+        """Only the original live call retains vectors; cold recovery has none."""
+        live = self._native_publications.get(token)
+        if live is None:
+            return
+        with self._lock:
+            if packet and not live['packet_applied']:
+                value = live['packet']
+                self._recent_packets.append(value)
+                if live['embedding'] is not None:
+                    self._recent_embeddings[value.packet_id] = live['embedding']
+                evicted = self._recent_packets[:-self._recent_max]
+                self._recent_packets = self._recent_packets[-self._recent_max:]
+                for old in evicted:
+                    self._recent_embeddings.pop(old.packet_id, None)
+                live['packet_applied'] = True
+            if cooldown and not live['cooldown_applied']:
+                if live['cooldown'] is not None:
+                    key, ts = live['cooldown']
+                    self._event_cooldowns[key] = ts
+                live['cooldown_applied'] = True
+
+    def _decide_convergence(self, new_packet, new_embedding, candidates, emb_cache, cooldowns):
         new_emb_norm = np.linalg.norm(new_embedding)
         if new_emb_norm < 1e-12:
-            return None
+            return None, None
         new_unit = new_embedding / new_emb_norm
 
         now_ts = int(time.time())
         best_match: Optional[Tuple[ResonancePacket, float]] = None
         best_sim = 0.0
-
-        with self._lock:
-            candidates = list(self._recent_packets)
-            emb_cache = dict(self._recent_embeddings)
 
         for pkt in candidates:
             # Must be same domain, different agent
@@ -307,15 +374,15 @@ class CollectiveField:
                 best_match = (pkt, sim)
 
         if best_match is None:
-            return None
+            return None, None
 
         other_pkt, semantic_sim = best_match
 
         # Cooldown check: don't fire for same agent pair + domain within window
         pair_key = self._pair_key(new_packet.agent_id, other_pkt.agent_id, new_packet.domain_id)
-        last_event_ts = self._event_cooldowns.get(pair_key, 0)
+        last_event_ts = cooldowns.get(pair_key, 0)
         if (now_ts - last_event_ts) < self.CONVERGENCE_COOLDOWN:
-            return None
+            return None, None
 
         # Compute alignment bonuses
         phase_align = self._phase_alignment(new_packet, other_pkt)
@@ -332,7 +399,7 @@ class CollectiveField:
 
         # Must clear minimum composite threshold
         if confidence < 0.45:
-            return None
+            return None, None
 
         # Build the event
         event = ConvergenceEvent(
@@ -357,11 +424,7 @@ class CollectiveField:
             summary=f"Convergence between {new_packet.agent_id} and {other_pkt.agent_id} in {new_packet.domain_id} (sim={semantic_sim:.2f})",
         )
 
-        # Persist + update cooldown
-        self.append_event(event)
-        self._event_cooldowns[pair_key] = now_ts
-
-        return event
+        return event, (pair_key, now_ts)
 
     @staticmethod
     def _pair_key(agent_a: str, agent_b: str, domain_id: str) -> str:
@@ -424,6 +487,9 @@ class CollectiveField:
 
     def _count_lines(self, path: str) -> int:
         """Count lines in a file without loading all data."""
+        backend = self._sql_backend()
+        if backend is not None:
+            return backend.packet_line_count()
         guarded_path = self._guard(path)
         if not os.path.exists(guarded_path):
             return 0

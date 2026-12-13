@@ -119,9 +119,11 @@ def _character_projections(intent, native_result, agent_id=None):
         native_character_definition_digest=native_digest,
         ordered_seed_concepts=list(i4._split_seed_text(seed.seed_text)),
         private_routing_allocation=private["scope_plan"], representation_lane=value["representation_lane"])
+    if not config.motif_memory_enabled:
+        source["motif_memory_enabled"] = False
     result = dict(native_character_definition_digest=native_result.seed_definition_digest,
         seed_eids=list(native_result.seed_eids), seed_motif_id=native_result.seed_motif_id,
-        seed_motif_object_id=str(native_result.seed_motif_object_id),
+        seed_motif_object_id=(str(native_result.seed_motif_object_id) if native_result.seed_motif_object_id is not None else None),
         ordered_source_results=[i4._json_result(asdict(s)) for s in native_result.sources],
         state=native_result.state)
     return source, result
@@ -147,7 +149,8 @@ def _agent_character_completion(intent, native_result, agent_id=None):
         definition_digest=source["genesis_definition_digest"],
         source_operation_key=source["parent_native_operation_key"], source_intent_digest=payload_digest(source),
         result_digest=payload_digest(result), seed_eids=result["seed_eids"], seed_motif_id=result["seed_motif_id"],
-        representation_ids=[s["representation_id"] for s in result["ordered_source_results"]]))
+        representation_ids=[s["representation_id"] for s in result["ordered_source_results"]],
+        **({"motif_memory_enabled": False} if source.get("motif_memory_enabled") is False else {})))
 
 
 def _read_truth(root, record):

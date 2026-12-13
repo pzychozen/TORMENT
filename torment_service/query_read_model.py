@@ -187,9 +187,14 @@ def _legacy_memberships(
     registry: MotifRegistry,
     *,
     workspace_id: str,
+    graph: Any = None, scope: str | None = None, qualifier: str | None = None,
 ) -> dict[int, tuple[QualifiedQueryMotifIdentity, ...]]:
     """Project current legacy memberships without changing registry state."""
     memberships: dict[int, list[QualifiedQueryMotifIdentity]] = {}
+    if registry._qualified_members:
+        current = registry.current_memberships(graph, scope=scope, qualifier=qualifier)
+        return {eid: tuple(QualifiedQueryMotifIdentity(workspace_id, registry.domain_id, mid) for mid in ids)
+                for eid, ids in current.items()}
     for motif in registry.motifs.values():
         qualified = QualifiedQueryMotifIdentity(
             workspace_id, motif.domain_id, motif.motif_id,
@@ -256,7 +261,8 @@ class _LegacyQualifiedQueryLane:
         min_score: float | None = None,
         type_filter: list[str] | tuple[str, ...] | None = None,
     ) -> tuple[QualifiedQueryHit, ...]:
-        memberships = _legacy_memberships(self._registry, workspace_id=self._workspace_id)
+        memberships = _legacy_memberships(self._registry, workspace_id=self._workspace_id,
+                                          graph=self._graph, scope=self._scope, qualifier=self._qualifier)
         hits = self._graph.search(
             query_text, top_k=top_k, user_id=user_id, min_score=min_score,
             type_filter=list(type_filter) if type_filter is not None else None,
@@ -330,6 +336,7 @@ class LegacyQualifiedQueryReadModel:
             for domain_id, graph in shared_graphs.items()
         }
         self._registries = dict(motif_registries)
+        self.source_qualified_memberships = all(reg._qualified_members for reg in self._registries.values())
         self._geometry = LegacyMotifGeometryAdapter(
             {domain_id: motif_registries[domain_id] for domain_id in shared_domain_order}
         )
@@ -576,7 +583,13 @@ class NativeQualifiedQueryReadModel:
         """Store an evolved SRG overlay under the exact current native witness."""
         scope = self._native_srg_scope(hit)
         with scope.open_readers() as readers:
-            source, _view = self._current_native_srg_view(hit, scope, readers)
+            source, view = self._current_native_srg_view(hit, scope, readers)
+            runtime = NativeSRGTransientRuntime(
+                readers._qualified_connection.connection,
+                legacy_source_namespace_id=scope.memory_runtime_scope.legacy_source_namespace_id,
+                process_state=self._srg_process_state,
+            )
+            report = runtime.effective_collision_report(view)
         identity = hit.memory_identity
         self._srg_process_state.set_overlay(
             core_id=self._runtime.native_core_id,
@@ -584,7 +597,7 @@ class NativeQualifiedQueryReadModel:
             eid=identity.eid,
             revision_id=source.revision_id,
             srg_state=state,
-            collision_report=source.payload.get("srg_collision"),
+            collision_report=report,
         )
 
     def _native_srg_scope(self, hit: QualifiedQueryHit) -> Any:

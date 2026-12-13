@@ -7,7 +7,7 @@ key before this boundary will open an existing native core.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -281,6 +281,7 @@ class NativeProductionRoutingCapability:
     world_process_state: NativeWorldProcessState = field(repr=False, compare=False)
     private_trajectory_evidence_process_state: NativePrivateTrajectoryEvidenceProcessState = field(repr=False, compare=False)
     _prepared_marker: object = field(repr=False, compare=False, default=None)
+    retention_contract: str | None = None
 
     def __post_init__(self) -> None:
         if self._prepared_marker is not _PRODUCTION_PREPARED:
@@ -294,6 +295,10 @@ class NativeProductionRoutingCapability:
         if any(not isinstance(scope, NativeFabricRoutingScope) for scope in self.routing_scopes):
             raise SubstrateConfigurationError("production routing capability scopes are invalid")
         _validate_lane(self.representation_lane)
+        if self.retention_contract is not None:
+            from .native_retention_contract import NATIVE_RETENTION_CONTRACT
+            if self.retention_contract != NATIVE_RETENTION_CONTRACT:
+                raise SubstrateConfigurationError("unknown production retention capability")
 
     def claimed_scope(
         self,
@@ -326,6 +331,7 @@ def _prepare_production_routing_capability(
     srg_process_state: NativeSRGProcessState,
     world_process_state: NativeWorldProcessState,
     private_trajectory_evidence_process_state: NativePrivateTrajectoryEvidenceProcessState,
+    retention_contract: str | None = None,
 ) -> NativeProductionRoutingCapability:
     """Construct the active capability for the private production owner only."""
 
@@ -339,6 +345,7 @@ def _prepare_production_routing_capability(
         world_process_state=world_process_state,
         private_trajectory_evidence_process_state=private_trajectory_evidence_process_state,
         _prepared_marker=_PRODUCTION_PREPARED,
+        retention_contract=retention_contract,
     )
 
 
@@ -395,6 +402,7 @@ class NativeFabricRouteRequest:
     provenance: ProvenanceV1
     governance: MemoryGovernanceFlags
     flexible_payload: Mapping[str, Any] = field(default_factory=dict)
+    motif_memory_enabled: bool = True
     raw_links: tuple[str, ...] | list[str] = ()
     qualified_link_targets: tuple[QualifiedCompatibilityLinkTarget, ...] | list[QualifiedCompatibilityLinkTarget] = ()
     lifecycle_state: str = "ORDINARY"
@@ -461,6 +469,10 @@ class NativeFabricRouteRequest:
             raise ValueError("precommit_symbol_state_owner must be callable when supplied")
         if type(self.precommit_parity_required) is not bool:
             raise ValueError("precommit_parity_required must be a boolean")
+        if type(self.motif_memory_enabled) is not bool:
+            raise ValueError("motif_memory_enabled must be Boolean")
+        if not self.motif_memory_enabled and not self.precommit_parity_required:
+            raise ValueError("motif OFF requires the qualified primary precommit route")
         if type(self.precommit_true_split_authorized) is not bool:
             raise ValueError("precommit_true_split_authorized must be a boolean")
         if self.precommit_true_split_authorized and not self.precommit_parity_required:
@@ -567,6 +579,40 @@ class NativeFabricMemoryRouter:
         if not isinstance(capability, (NativeFabricRoutingCapability, NativeProductionRoutingCapability)):
             raise ValueError("a prepared native routing capability is required")
         self._capability = capability
+
+    def motif_maintenance(self, *, data_dir: str, workspace_id: str, domain_id: str,
+                          agent_id: str | None, action: str, policy, allow_new_merge=True, **kwargs):
+        """M2 workflow on the same claimed owner/capability as memory writes."""
+        from ..motif_geometry_port import NativeScopedMotifGeometryAdapter
+        from ..motif_maintenance import NativeMotifMaintenanceAdapter, entropy_report_for_geometry
+        from .native_motif_merge_runtime import NativeMotifMergeRuntime
+        scope = self._capability.claimed_scope(workspace_id=workspace_id,
+            scope="shared" if agent_id is None else "private",
+            agent_id=agent_id, domain_id=domain_id)
+        if scope is None:
+            raise SubstrateConfigurationError("motif workflow scope is not claimed")
+        with open_existing_native_core_connection(self._capability.core_database_path) as opened:
+            connection = opened.connection
+            _revalidate_capability_for_route(self._capability, connection)
+            geometry = NativeScopedMotifGeometryAdapter(NativeMotifRuntimeReader(connection),
+                domain_id=domain_id, motif_alias_namespace_id=scope.motif_alias_namespace_id,
+                semantic_scope_id=scope.runtime_scope.semantic_scope_id,
+                expected_dimension=_capability_representation_lane(self._capability).dimension)
+            if action == "entropy":
+                return entropy_report_for_geometry(geometry.list_motifs(domain_id),
+                    target_n=int(policy.get("motif_entropy_target_n", 24)))
+            maintenance = NativeMotifMaintenanceAdapter(geometry, data_dir=data_dir,
+                workspace_id=workspace_id, domain_id=domain_id, private_agent_id=agent_id,
+                merge_mutator=NativeMotifMergeRuntime(connection, routing_scope=scope,
+                    domain_id=domain_id, process_order=self._capability.process_order, allow_new_merge=allow_new_merge))
+            if action == "list":
+                return maintenance.workflow_store.list_merge_suggestions(**kwargs)
+            if action == 'committed':
+                suggestion = maintenance.workflow_store.suggestions.get(kwargs['suggestion_id'])
+                return suggestion is not None and maintenance._merge_mutator.has_committed_suggestion(suggestion)
+            if action == "decide":
+                return maintenance.decide_merge(**kwargs)
+            raise ValueError("unknown motif workflow action")
 
     def qualify(self, request: NativeFabricRouteRequest) -> NativeFabricRouteQualification:
         """Classify route selection before opening or mutating the native core."""
@@ -811,7 +857,12 @@ class NativeFabricMemoryRouter:
         if recovered_primary is not None:
             # A completed canonical source must win over a later duplicate
             # search, including after process-local owners are recreated.
-            if recovered_split is not None:
+            if not request.motif_memory_enabled:
+                if recovered_split is not None or recovered_split_attach is not None:
+                    raise SubstrateInvariantViolation("motif OFF operation has a split receipt")
+                motif_ids, created_motif, precommit_true_split = (), None, False
+                duplicate_disposition = "NOT_APPLICABLE"
+            elif recovered_split is not None:
                 if recovered_split_attach is None:
                     raise SubstrateInvariantViolation(
                         "precommit true split finalization has no Stage-A outcome context"
@@ -833,9 +884,9 @@ class NativeFabricMemoryRouter:
                 precommit_true_split = False
                 duplicate_disposition = "NOT_APPLICABLE"
             reader = NativeMotifRuntimeReader(connection)
-            with self._capability.process_order.locked_catalog(
+            with (self._capability.process_order.locked_catalog(
                 reader=reader, routing_scope=routing_scope, domain_id=request.domain_id,
-            ):
+            ) if request.motif_memory_enabled else nullcontext()):
                 world_runtime.ensure_initialized()
                 world_runtime.register_fresh_created(
                     eid=recovered_primary.eid,
@@ -1093,153 +1144,40 @@ class NativeFabricMemoryRouter:
             )
 
         reader = NativeMotifRuntimeReader(connection)
-        with self._capability.process_order.locked_catalog(
+        with (self._capability.process_order.locked_catalog(
             reader=reader, routing_scope=routing_scope, domain_id=request.domain_id,
-        ) as ordered_catalog:
-            # A non-authorized route may still restore every ordinary precommit
-            # owner.  Preview is pure and is therefore the earliest truthful
-            # place to reject the one topology it has not qualified.
-            preview = None
-            if not request.precommit_true_split_authorized and recovered_split_attach is None:
-                preview = composition.prepare_plan_from_ordered_catalog(
-                    composition_request, ordered_catalog,
-                )
-                if preview.split_plan is not None:
-                    raise NativePrecommitTrueSplitRefused(
-                        "precommit motif plan requires unqualified true-split topology"
-                    )
-            reservation = precommit.reserve(composition_request)
-            _observe_precommit_spawn(request, reservation.eid)
-            precommit_true_split = recovered_split_attach is not None
-            if recovered_split_attach is not None:
-                split_plan = recovered_split_attach.plan
-                if split_plan.candidate_member_object_id != reservation.memory_object_id:
-                    raise SubstrateInvariantViolation(
-                        "precommit split attach does not belong to the reserved memory"
-                    )
-                try:
-                    motif_result = motif_service.finalize_precommit_attached_split(
-                        idempotency_namespace_id=routing_scope.idempotency_namespace_id,
-                        idempotency_key=_precommit_split_finalize_key(composition_request),
-                        motif_identity_namespace_id=routing_scope.motif_identity_namespace_id,
-                        membership_identity_namespace_id=routing_scope.membership_identity_namespace_id,
-                        motif_alias_namespace_id=routing_scope.motif_alias_namespace_id,
-                        plan=split_plan,
-                        attached_parent_revision_id=recovered_split_attach.mutation.motif_revision_id,
-                        attached_candidate_membership_id=recovered_split_attach.mutation.membership_relationship_id,
-                        request_identity=split_request_identity,
-                    )
-                except Exception as exc:
-                    attempt_origin = _attempt_origin_for(duplicate_disposition)
-                    precommit.abort(
-                        request=composition_request,
-                        reservation=reservation,
-                        disposition="PRECOMMIT_MOTIF_ATTACH_FAILURE",
-                        attempt_origin=attempt_origin,
-                        reinforcement_disposition=duplicate_disposition,
-                        failure_stage="I4B2_STAGE_1",
-                    )
-                    raise NativePrecommitAttachFailure(
-                        _primary_outcome(
-                            request,
-                            attempt_origin=attempt_origin,
-                            reinforcement_disposition=duplicate_disposition,
-                            final_storage_outcome="NO_WRITE",
-                            create_failure_disposition="PRECOMMIT_MOTIF_ATTACH_FAILURE_RAISED",
-                            committed=False,
-                            eid=reservation.eid,
-                            object_id=reservation.memory_object_id,
-                            revision_id=reservation.memory_revision_id,
-                        )
-                    ) from exc
-                failure_stage_count = 2
-                runtime_motif_id = split_plan.parent_state.runtime_motif_id
-                motif_ids = _split_runtime_motif_ids(connection, routing_scope, motif_result)
-                # Stage A may have survived a restart, but the child joins live
-                # process order only after this Stage-B transaction commits.
-                # The original parent already owns its position.
-                self._capability.process_order.append_created(
-                    routing_scope=routing_scope,
-                    domain_id=request.domain_id,
-                    runtime_motif_id=motif_result.child_runtime_motif_id,
-                )
-                enrichment_patch = dict(recovered_split_attach.precommit_context["enrichment_patch"])
-                primary_tension = float(recovered_split_attach.precommit_context["primary_tension"])
+        ) if request.motif_memory_enabled else nullcontext(())) as ordered_catalog:
+            if not request.motif_memory_enabled:
+                # Reuse the same reserved source, canonical commit, embedding,
+                # world owners. Only the optional motif/symbol stages
+                # are absent; no hidden motif is created for an OFF memory.
+                reservation = precommit.reserve(composition_request)
+                _observe_precommit_spawn(request, reservation.eid)
+                motif_ids, created_motif, precommit_true_split = (), None, False
+                enrichment_patch = {}
             else:
-                if preview is None:
+                # A non-authorized route may still restore every ordinary precommit
+                # owner.  Preview is pure and is therefore the earliest truthful
+                # place to reject the one topology it has not qualified.
+                preview = None
+                if not request.precommit_true_split_authorized and recovered_split_attach is None:
                     preview = composition.prepare_plan_from_ordered_catalog(
-                        composition_request, ordered_catalog
+                        composition_request, ordered_catalog,
                     )
-                if preview.split_plan is None:
+                    if preview.split_plan is not None:
+                        raise NativePrecommitTrueSplitRefused(
+                            "precommit motif plan requires unqualified true-split topology"
+                        )
+                reservation = precommit.reserve(composition_request)
+                _observe_precommit_spawn(request, reservation.eid)
+                precommit_true_split = recovered_split_attach is not None
+                if recovered_split_attach is not None:
+                    split_plan = recovered_split_attach.plan
+                    if split_plan.candidate_member_object_id != reservation.memory_object_id:
+                        raise SubstrateInvariantViolation(
+                            "precommit split attach does not belong to the reserved memory"
+                        )
                     try:
-                        _commit_precommit_motif(
-                            connection, composition_request, preview, reservation,
-                        )
-                    except Exception as exc:
-                        attempt_origin = _attempt_origin_for(duplicate_disposition)
-                        precommit.abort(
-                            request=composition_request,
-                            reservation=reservation,
-                            disposition="PRECOMMIT_MOTIF_ATTACH_FAILURE",
-                            attempt_origin=attempt_origin,
-                            reinforcement_disposition=duplicate_disposition,
-                        )
-                        raise NativePrecommitAttachFailure(
-                            _primary_outcome(
-                                request,
-                                attempt_origin=attempt_origin,
-                                reinforcement_disposition=duplicate_disposition,
-                                final_storage_outcome="NO_WRITE",
-                                create_failure_disposition="PRECOMMIT_MOTIF_ATTACH_FAILURE_RAISED",
-                                committed=False,
-                                eid=reservation.eid,
-                                object_id=reservation.memory_object_id,
-                                revision_id=reservation.memory_revision_id,
-                            )
-                        ) from exc
-                    runtime_motif_id = preview.prospective_motif_state.runtime_motif_id
-                    motif_ids = (runtime_motif_id,)
-                    created_motif = (
-                        runtime_motif_id if preview.decision.kind == "CREATE_NEW" else None
-                    )
-                    if runtime_motif_id not in {
-                        item.read_model.runtime_motif_id for item in ordered_catalog
-                    }:
-                        self._capability.process_order.append_created(
-                            routing_scope=routing_scope,
-                            domain_id=request.domain_id,
-                            runtime_motif_id=runtime_motif_id,
-                        )
-                    enrichment_patch = dict(preview.enrichment_patch)
-                    primary_tension = float(preview.primary_field_row.get("tension", 0.0) or 0.0)
-                else:
-                    precommit_true_split = True
-                    failure_stage_count = 0
-                    source = motif_service.get_current_motif(preview.selected_motif_object_id)
-                    split_plan = replace(
-                        preview.split_plan,
-                        candidate_member_object_id=reservation.memory_object_id,
-                    )
-                    try:
-                        stage_a = motif_service.attach_member_for_precommit_split(
-                            idempotency_namespace_id=routing_scope.idempotency_namespace_id,
-                            idempotency_key=_precommit_split_attach_key(composition_request),
-                            motif_alias_namespace_id=routing_scope.motif_alias_namespace_id,
-                            membership_identity_namespace_id=routing_scope.membership_identity_namespace_id,
-                            plan=split_plan,
-                            attached_parent_state=precommit_split_attach_state(preview, source.state),
-                            request_identity=split_request_identity,
-                            precommit_context={
-                                "enrichment_patch": dict(preview.enrichment_patch),
-                                "primary_tension": float(
-                                    preview.primary_field_row.get("tension", 0.0) or 0.0
-                                ),
-                                "reinforcement_disposition": duplicate_disposition,
-                            },
-                        )
-                        failure_stage_count = 1
-                        if _test_stop_after == "precommit_split_after_stage_a":
-                            raise RuntimeError("forced interruption after precommit split stage A")
                         motif_result = motif_service.finalize_precommit_attached_split(
                             idempotency_namespace_id=routing_scope.idempotency_namespace_id,
                             idempotency_key=_precommit_split_finalize_key(composition_request),
@@ -1247,36 +1185,10 @@ class NativeFabricMemoryRouter:
                             membership_identity_namespace_id=routing_scope.membership_identity_namespace_id,
                             motif_alias_namespace_id=routing_scope.motif_alias_namespace_id,
                             plan=split_plan,
-                            attached_parent_revision_id=stage_a.motif_revision_id,
-                            attached_candidate_membership_id=stage_a.membership_relationship_id,
+                            attached_parent_revision_id=recovered_split_attach.mutation.motif_revision_id,
+                            attached_candidate_membership_id=recovered_split_attach.mutation.membership_relationship_id,
                             request_identity=split_request_identity,
                         )
-                        failure_stage_count = 2
-                    except RuntimeError as exc:
-                        if _test_stop_after == "precommit_split_after_stage_a":
-                            raise
-                        attempt_origin = _attempt_origin_for(duplicate_disposition)
-                        precommit.abort(
-                            request=composition_request,
-                            reservation=reservation,
-                            disposition="PRECOMMIT_MOTIF_ATTACH_FAILURE",
-                            attempt_origin=attempt_origin,
-                            reinforcement_disposition=duplicate_disposition,
-                            failure_stage=f"I4B2_STAGE_{failure_stage_count}",
-                        )
-                        raise NativePrecommitAttachFailure(
-                            _primary_outcome(
-                                request,
-                                attempt_origin=attempt_origin,
-                                reinforcement_disposition=duplicate_disposition,
-                                final_storage_outcome="NO_WRITE",
-                                create_failure_disposition="PRECOMMIT_MOTIF_ATTACH_FAILURE_RAISED",
-                                committed=False,
-                                eid=reservation.eid,
-                                object_id=reservation.memory_object_id,
-                                revision_id=reservation.memory_revision_id,
-                            )
-                        ) from exc
                     except Exception as exc:
                         attempt_origin = _attempt_origin_for(duplicate_disposition)
                         precommit.abort(
@@ -1285,7 +1197,7 @@ class NativeFabricMemoryRouter:
                             disposition="PRECOMMIT_MOTIF_ATTACH_FAILURE",
                             attempt_origin=attempt_origin,
                             reinforcement_disposition=duplicate_disposition,
-                            failure_stage=f"I4B2_STAGE_{failure_stage_count}",
+                            failure_stage="I4B2_STAGE_1",
                         )
                         raise NativePrecommitAttachFailure(
                             _primary_outcome(
@@ -1300,29 +1212,177 @@ class NativeFabricMemoryRouter:
                                 revision_id=reservation.memory_revision_id,
                             )
                         ) from exc
+                    failure_stage_count = 2
                     runtime_motif_id = split_plan.parent_state.runtime_motif_id
                     motif_ids = _split_runtime_motif_ids(connection, routing_scope, motif_result)
-                    created_motif = None
+                    # Stage A may have survived a restart, but the child joins live
+                    # process order only after this Stage-B transaction commits.
+                    # The original parent already owns its position.
                     self._capability.process_order.append_created(
                         routing_scope=routing_scope,
                         domain_id=request.domain_id,
                         runtime_motif_id=motif_result.child_runtime_motif_id,
                     )
-                    enrichment_patch = dict(preview.enrichment_patch)
-                    primary_tension = float(preview.primary_field_row.get("tension", 0.0) or 0.0)
-                    if _test_stop_after == "precommit_split_after_stage_b":
-                        raise RuntimeError("forced interruption after precommit split stage B")
-            if precommit_true_split:
-                created_motif = None
-            if request.precommit_symbol_state_owner is not None:
-                external_effect = NativePrecommitSymbolStateEffect(
-                    workspace_id=request.workspace_id,
-                    agent_id=request.agent_id,
-                    runtime_motif_id=runtime_motif_id,
-                    current_tension=primary_tension,
-                    enrichment=enrichment_patch,
-                )
-                enrichment_patch = dict(request.precommit_symbol_state_owner(external_effect))
+                    enrichment_patch = dict(recovered_split_attach.precommit_context["enrichment_patch"])
+                    primary_tension = float(recovered_split_attach.precommit_context["primary_tension"])
+                else:
+                    if preview is None:
+                        preview = composition.prepare_plan_from_ordered_catalog(
+                            composition_request, ordered_catalog
+                        )
+                    if preview.split_plan is None:
+                        try:
+                            _commit_precommit_motif(
+                                connection, composition_request, preview, reservation,
+                            )
+                        except Exception as exc:
+                            attempt_origin = _attempt_origin_for(duplicate_disposition)
+                            precommit.abort(
+                                request=composition_request,
+                                reservation=reservation,
+                                disposition="PRECOMMIT_MOTIF_ATTACH_FAILURE",
+                                attempt_origin=attempt_origin,
+                                reinforcement_disposition=duplicate_disposition,
+                            )
+                            raise NativePrecommitAttachFailure(
+                                _primary_outcome(
+                                    request,
+                                    attempt_origin=attempt_origin,
+                                    reinforcement_disposition=duplicate_disposition,
+                                    final_storage_outcome="NO_WRITE",
+                                    create_failure_disposition="PRECOMMIT_MOTIF_ATTACH_FAILURE_RAISED",
+                                    committed=False,
+                                    eid=reservation.eid,
+                                    object_id=reservation.memory_object_id,
+                                    revision_id=reservation.memory_revision_id,
+                                )
+                            ) from exc
+                        runtime_motif_id = preview.prospective_motif_state.runtime_motif_id
+                        motif_ids = (runtime_motif_id,)
+                        created_motif = (
+                            runtime_motif_id if preview.decision.kind == "CREATE_NEW" else None
+                        )
+                        if runtime_motif_id not in {
+                            item.read_model.runtime_motif_id for item in ordered_catalog
+                        }:
+                            self._capability.process_order.append_created(
+                                routing_scope=routing_scope,
+                                domain_id=request.domain_id,
+                                runtime_motif_id=runtime_motif_id,
+                            )
+                        enrichment_patch = dict(preview.enrichment_patch)
+                        primary_tension = float(preview.primary_field_row.get("tension", 0.0) or 0.0)
+                    else:
+                        precommit_true_split = True
+                        failure_stage_count = 0
+                        source = motif_service.get_current_motif(preview.selected_motif_object_id)
+                        split_plan = replace(
+                            preview.split_plan,
+                            candidate_member_object_id=reservation.memory_object_id,
+                        )
+                        try:
+                            stage_a = motif_service.attach_member_for_precommit_split(
+                                idempotency_namespace_id=routing_scope.idempotency_namespace_id,
+                                idempotency_key=_precommit_split_attach_key(composition_request),
+                                motif_alias_namespace_id=routing_scope.motif_alias_namespace_id,
+                                membership_identity_namespace_id=routing_scope.membership_identity_namespace_id,
+                                plan=split_plan,
+                                attached_parent_state=precommit_split_attach_state(preview, source.state),
+                                request_identity=split_request_identity,
+                                precommit_context={
+                                    "enrichment_patch": dict(preview.enrichment_patch),
+                                    "primary_tension": float(
+                                        preview.primary_field_row.get("tension", 0.0) or 0.0
+                                    ),
+                                    "reinforcement_disposition": duplicate_disposition,
+                                },
+                            )
+                            failure_stage_count = 1
+                            if _test_stop_after == "precommit_split_after_stage_a":
+                                raise RuntimeError("forced interruption after precommit split stage A")
+                            motif_result = motif_service.finalize_precommit_attached_split(
+                                idempotency_namespace_id=routing_scope.idempotency_namespace_id,
+                                idempotency_key=_precommit_split_finalize_key(composition_request),
+                                motif_identity_namespace_id=routing_scope.motif_identity_namespace_id,
+                                membership_identity_namespace_id=routing_scope.membership_identity_namespace_id,
+                                motif_alias_namespace_id=routing_scope.motif_alias_namespace_id,
+                                plan=split_plan,
+                                attached_parent_revision_id=stage_a.motif_revision_id,
+                                attached_candidate_membership_id=stage_a.membership_relationship_id,
+                                request_identity=split_request_identity,
+                            )
+                            failure_stage_count = 2
+                        except RuntimeError as exc:
+                            if _test_stop_after == "precommit_split_after_stage_a":
+                                raise
+                            attempt_origin = _attempt_origin_for(duplicate_disposition)
+                            precommit.abort(
+                                request=composition_request,
+                                reservation=reservation,
+                                disposition="PRECOMMIT_MOTIF_ATTACH_FAILURE",
+                                attempt_origin=attempt_origin,
+                                reinforcement_disposition=duplicate_disposition,
+                                failure_stage=f"I4B2_STAGE_{failure_stage_count}",
+                            )
+                            raise NativePrecommitAttachFailure(
+                                _primary_outcome(
+                                    request,
+                                    attempt_origin=attempt_origin,
+                                    reinforcement_disposition=duplicate_disposition,
+                                    final_storage_outcome="NO_WRITE",
+                                    create_failure_disposition="PRECOMMIT_MOTIF_ATTACH_FAILURE_RAISED",
+                                    committed=False,
+                                    eid=reservation.eid,
+                                    object_id=reservation.memory_object_id,
+                                    revision_id=reservation.memory_revision_id,
+                                )
+                            ) from exc
+                        except Exception as exc:
+                            attempt_origin = _attempt_origin_for(duplicate_disposition)
+                            precommit.abort(
+                                request=composition_request,
+                                reservation=reservation,
+                                disposition="PRECOMMIT_MOTIF_ATTACH_FAILURE",
+                                attempt_origin=attempt_origin,
+                                reinforcement_disposition=duplicate_disposition,
+                                failure_stage=f"I4B2_STAGE_{failure_stage_count}",
+                            )
+                            raise NativePrecommitAttachFailure(
+                                _primary_outcome(
+                                    request,
+                                    attempt_origin=attempt_origin,
+                                    reinforcement_disposition=duplicate_disposition,
+                                    final_storage_outcome="NO_WRITE",
+                                    create_failure_disposition="PRECOMMIT_MOTIF_ATTACH_FAILURE_RAISED",
+                                    committed=False,
+                                    eid=reservation.eid,
+                                    object_id=reservation.memory_object_id,
+                                    revision_id=reservation.memory_revision_id,
+                                )
+                            ) from exc
+                        runtime_motif_id = split_plan.parent_state.runtime_motif_id
+                        motif_ids = _split_runtime_motif_ids(connection, routing_scope, motif_result)
+                        created_motif = None
+                        self._capability.process_order.append_created(
+                            routing_scope=routing_scope,
+                            domain_id=request.domain_id,
+                            runtime_motif_id=motif_result.child_runtime_motif_id,
+                        )
+                        enrichment_patch = dict(preview.enrichment_patch)
+                        primary_tension = float(preview.primary_field_row.get("tension", 0.0) or 0.0)
+                        if _test_stop_after == "precommit_split_after_stage_b":
+                            raise RuntimeError("forced interruption after precommit split stage B")
+                if precommit_true_split:
+                    created_motif = None
+                if request.precommit_symbol_state_owner is not None:
+                    external_effect = NativePrecommitSymbolStateEffect(
+                        workspace_id=request.workspace_id,
+                        agent_id=request.agent_id,
+                        runtime_motif_id=runtime_motif_id,
+                        current_tension=primary_tension,
+                        enrichment=enrichment_patch,
+                    )
+                    enrichment_patch = dict(request.precommit_symbol_state_owner(external_effect))
             # Keep the pre-existing world registration boundary unchanged:
             # initialization is immediately before canonical source commit,
             # while registration happens only if that commit returns.
@@ -1785,6 +1845,7 @@ def _new_memory_composition_request(
         prior_tension=request.prior_tension,
         qualified_link_intents=translation.qualified_link_intents,
         unresolved_link_references=translation.unresolved_link_references,
+        motif_memory_enabled=request.motif_memory_enabled,
     )
 
 
@@ -2176,6 +2237,8 @@ def _routing_input_digest(
             for item in request.qualified_link_targets
         ],
     }
+    if not request.motif_memory_enabled:
+        payload['motif_memory_enabled'] = False
     return hashlib.sha256(canonical_intent_text(payload).encode("utf-8")).hexdigest()
 
 

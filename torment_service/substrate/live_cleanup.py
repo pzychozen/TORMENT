@@ -70,6 +70,15 @@ def live_owner_operations(cls):
             continue
         @wraps(function)
         def operation(owner, *args, _function=function, **kwargs):
+            from contextlib import nullcontext
+            host = vars(owner).get('_qualified_host')
+            boundary = host.operation() if host is not None else nullcontext()
+            from .post_write_health import integrity_operation
+            native = vars(owner).get('native_owner')
+            physical = integrity_operation(native.authority_facts.data_root) if native is not None else nullcontext()
+            with physical, boundary:
+                return invoke(owner, _function, args, kwargs)
+        def invoke(owner, _function, args, kwargs):
             if vars(owner).get('_closed'):
                 raise SubstrateConfigurationError('runtime is closed or cleanup is pending')
             session = vars(owner).get('_live_session')

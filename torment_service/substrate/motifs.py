@@ -2071,8 +2071,10 @@ class NativeMotifService:
             """
             SELECT t.transition_id,t.operation_id,o.output_ordinal,o.output_role,o.output_kind,
                    o.object_id,o.object_revision_id,o.object_revision_ordinal,
-                   o.relationship_id,o.relationship_revision_id,o.relationship_revision_ordinal
+                   o.relationship_id,o.relationship_revision_id,o.relationship_revision_ordinal,
+                   p.operation_kind,p.canonical_intent_json
               FROM semantic_transitions t JOIN operation_outputs o ON o.operation_id=t.operation_id
+              JOIN operations p ON p.operation_id=t.operation_id
              WHERE t.operation_id=? AND t.transition_kind IN (
                    'NATIVE_MOTIF_SPLIT_WITH_MEMBER',
                    'NATIVE_I4B2_PRECOMMIT_SPLIT_FINALIZE'
@@ -2101,6 +2103,19 @@ class NativeMotifService:
                 return None
         if not retired or not child_members:
             return None
+        # Stage B does not publish an output for the unchanged Stage-A
+        # membership. Recover that historical result from its immutable intent,
+        # never from current membership (which may have evolved since then).
+        if parent[11] == "NATIVE_I4B2_PRECOMMIT_SPLIT_FINALIZE":
+            try:
+                intent = json.loads(parent[12])
+                plan = _split_plan_from_intent(intent["final_split"])
+                if not plan.candidate_in_child:
+                    candidate_parent = UUID(intent["attached_candidate_membership_id"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise SubstrateInvariantViolation(
+                    "precommit split finalization result intent is malformed"
+                ) from exc
         alias = self._connection.execute(
             "SELECT alias_value FROM legacy_object_aliases WHERE object_id=? AND alias_kind=?",
             (child[5], MOTIF_ID_ALIAS_KIND),

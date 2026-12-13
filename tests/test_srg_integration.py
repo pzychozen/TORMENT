@@ -27,6 +27,15 @@ from torment_service.srg_engine import (
 )
 
 
+# R08: these historical recognizer examples now explicitly select their modes.
+# Every original expected result/assertion remains unchanged. Unconfigured and
+# ambiguous cases are covered by test_r08_modes.py.
+from torment_service.srg_character_modes import modes_from_selections
+EXPLICIT_EXAMPLE_MODES = modes_from_selections({
+    "schema": "torment.creator-selection/1",
+    "fields": {"srg-mode0": "playful", "srg-mode1": "protector", "srg-mode2": "self"},
+})
+
 # ============================================================================
 # 1. Flag OFF — zero SRG impact
 # ============================================================================
@@ -558,32 +567,32 @@ class TestCharacterModeDetectionIntegration(unittest.TestCase):
 
     def test_playful_text(self):
         self.assertEqual(
-            detect_character_mode("playful and curious about everything"),
+            detect_character_mode("playful and curious about everything", character_modes=EXPLICIT_EXAMPLE_MODES),
             "playful"
         )
 
     def test_protector_text(self):
         self.assertEqual(
-            detect_character_mode("fierce protective guardian with intensity"),
+            detect_character_mode("fierce protective guardian with intensity", character_modes=EXPLICIT_EXAMPLE_MODES),
             "protector"
         )
 
     def test_self_text(self):
         self.assertEqual(
-            detect_character_mode("the core bond that is authentic and true"),
+            detect_character_mode("the core bond that is authentic and true", character_modes=EXPLICIT_EXAMPLE_MODES),
             "self"
         )
 
     def test_mixed_text_highest_wins(self):
         mode = detect_character_mode(
             "fierce protective loyal guardian who is also playful"
-        )
+        , character_modes=EXPLICIT_EXAMPLE_MODES)
         # protector: fierce, protective, loyal, guardian = 4 hits
         # playful: playful = 1 hit
         self.assertEqual(mode, "protector")
 
     def test_generic_text_empty(self):
-        self.assertEqual(detect_character_mode("hello how are you today"), "")
+        self.assertEqual(detect_character_mode("hello how are you today", character_modes=EXPLICIT_EXAMPLE_MODES), "")
 
 
 if __name__ == "__main__":

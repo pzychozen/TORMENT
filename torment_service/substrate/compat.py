@@ -240,13 +240,19 @@ class NativeMemoryCompatibilityFacade:
                    r.existence_state,r.lifecycle_state,r.lifecycle_authoritative,
                    r.governance_state,r.authority_category,r.provenance_id,
                    r.payload_format,r.payload_text,r.lineage_kind,
-                   r.predecessor_revision_id,r.predecessor_revision_ordinal
+                   r.predecessor_revision_id,r.predecessor_revision_ordinal,
+                   g.object_id,g.protected,g.non_shareable,g.collective_export_blocked,
+                   g.collective_reingest_blocked,g.decay_accelerated
               FROM legacy_object_aliases a
               JOIN objects o ON o.object_id=a.object_id
               JOIN object_revisions r
                 ON r.object_id=o.object_id
                AND r.object_revision_id=o.current_revision_id
                AND r.revision_ordinal=o.current_revision_ordinal
+              LEFT JOIN object_revision_governance g
+                ON g.object_id=o.object_id
+               AND g.object_revision_id=r.object_revision_id
+               AND g.object_revision_ordinal=r.revision_ordinal
              WHERE a.legacy_source_namespace_id=?
                AND a.alias_kind='EID'
                AND a.alias_value IN ({placeholders})
@@ -305,6 +311,17 @@ class NativeMemoryCompatibilityFacade:
         result: list[LegacyMemoryView] = []
         for eid in requested:
             row = by_eid[eid]
+            payload = _payload_mapping(row[12], row[13])
+            # R20: the qualified original revision owns these facts. Carry
+            # them in the existing source batch, never select or filter here.
+            # Explicit absence keeps the previous legacy-compatible shape.
+            if row[17] is not None:
+                facts = row[18:23]
+                if any(value not in (0, 1) for value in facts):
+                    raise SubstrateInvariantViolation("stored governance facts are not exact booleans")
+                payload['governance'] = dict(zip((
+                    'protected', 'non_shareable', 'collective_export_blocked',
+                    'collective_reingest_blocked', 'decay_accelerated'), map(bool, facts)))
             result.append(LegacyMemoryView(
                 eid,
                 native_id_from_bytes(row[1]),
@@ -317,7 +334,7 @@ class NativeMemoryCompatibilityFacade:
                 row[9],
                 row[10],
                 native_id_from_bytes(row[11]) if row[11] is not None else None,
-                MappingProxyType(_payload_mapping(row[12], row[13])),
+                MappingProxyType(payload),
                 tuple(references[eid]),
             ))
         return tuple(result)

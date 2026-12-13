@@ -8,6 +8,7 @@ from __future__ import annotations
 from ..diagnostic_query_timing import timed
 
 from dataclasses import dataclass
+from functools import wraps
 import json
 import sqlite3
 import time
@@ -17,6 +18,38 @@ from uuid import UUID
 from .errors import SubstrateConfigurationError, SubstrateSchemaCompatibilityError
 from .ids import generate_native_id, native_id_to_bytes
 from .runtime_qualification import qualify_runtime
+
+
+from .post_write_health import current_post_write_health
+
+def _expire_post_write_health_on_failure(function):
+    """Keep a caught schema/qualification failure from retaining health proof."""
+    @wraps(function)
+    def guarded(connection, *args, **kwargs):
+        context = current_post_write_health(connection)
+        from .live_session import current_session
+        session = current_session()
+        from .post_write_health import physical_lifetime
+        physical = physical_lifetime(connection)
+        if context is None and session is None and physical is None:
+            return function(connection, *args, **kwargs)
+        try:
+            return function(connection, *args, **kwargs)
+        except BaseException:
+            if context is not None:
+                context.invalidate("schema or connection qualification failed")
+            if session is not None:
+                session.invalidate("schema or connection qualification failed")
+            if physical is not None:
+                physical.invalidate("schema or connection qualification failed")
+            raise
+    return guarded
+
+
+def _scan_integrity_pair(connection: sqlite3.Connection) -> None:
+    """The existing physical pair, including the original error behavior."""
+    _require_foreign_key_integrity(connection)
+    _require_sqlite_integrity(connection)
 
 
 SCHEMA_ID: Final[str] = "torment.memory.substrate"
@@ -432,6 +465,7 @@ class RootRecoveryIntegrityContext:
             self._validated_version = after
 
 
+@_expire_post_write_health_on_failure
 def open_schema(
     connection: sqlite3.Connection,
     *,
@@ -452,12 +486,14 @@ def open_schema(
     return metadata
 
 
+@_expire_post_write_health_on_failure
 def validate_schema(connection: sqlite3.Connection) -> SchemaMetadata:
     """Validate required structural health without modifying schema or metadata."""
     _require_qualified_connection(connection)
     return _validate_schema(connection)
 
 
+@_expire_post_write_health_on_failure
 def require_current_schema(connection: sqlite3.Connection) -> SchemaMetadata:
     """Require v1.2 for APIs that need revision-bound runtime order facts."""
     metadata = open_schema(connection)
@@ -578,6 +614,9 @@ def _before_v1_1_to_v1_2_metadata_write(connection: sqlite3.Connection) -> None:
 
 
 def _require_qualified_connection(connection: sqlite3.Connection) -> None:
+    from .collective_qualification import schema as collective_schema
+    if collective_schema(connection) is not None:
+        return
     if not isinstance(connection, sqlite3.Connection):
         raise SubstrateConfigurationError("a qualified sqlite connection is required")
     from .admitted_runtime import admitted_schema
@@ -595,11 +634,16 @@ def _require_qualified_connection(connection: sqlite3.Connection) -> None:
 
 
 @timed("schema.validation")
+@_expire_post_write_health_on_failure
 def _validate_schema(
     connection: sqlite3.Connection,
     *,
     _integrity_context: RootRecoveryIntegrityContext | None = None,
 ) -> SchemaMetadata:
+    from .collective_qualification import schema as collective_schema
+    qualified = collective_schema(connection)
+    if qualified is not None:
+        return qualified
     from .admitted_runtime import admitted_schema
     admitted = admitted_schema(connection)
     if admitted is not None:
@@ -621,6 +665,12 @@ def _validate_schema(
     ):
         raise SubstrateSchemaCompatibilityError("native core metadata is incompatible")
     expected_tables, expected_indexes, expected_triggers = _schema_expectations(major, minor)
+    from .collective_schema import catalog as collective_catalog
+    expected_tables, expected_indexes = collective_catalog(connection, expected_tables, expected_indexes)
+    from .proposal_schema import catalog as proposal_catalog
+    expected_tables, expected_indexes = proposal_catalog(connection, expected_tables, expected_indexes)
+    from .echo_schema import catalog as echo_catalog
+    expected_tables, expected_indexes = echo_catalog(connection, expected_tables, expected_indexes)
     if tables != expected_tables:
         raise SubstrateSchemaCompatibilityError("required native tables do not match declared schema version")
     indexes = {
@@ -639,7 +689,11 @@ def _validate_schema(
     if (major, minor) == _CURRENT_SCHEMA_VERSION:
         _validate_runtime_order_structure(connection)
     _validate_migration_ledger(connection, major, minor)
-    if _integrity_context is None:
+    from .live_session import qualified_session
+    session = qualified_session(connection, namespace=False)
+    if session is not None:
+        session.statistics["schema_reuses"] += 1
+    elif _integrity_context is None:
         _require_foreign_key_integrity(connection)
         _require_sqlite_integrity(connection)
     else:
@@ -649,14 +703,22 @@ def _validate_schema(
 
 @timed("schema.foreign_key_check")
 def _require_foreign_key_integrity(connection: sqlite3.Connection) -> None:
-    if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-        raise SubstrateSchemaCompatibilityError("foreign-key structural health check failed")
+    from .post_write_health import physical_lifetime
+    scope = physical_lifetime(connection)
+    if scope is not None and scope.require_integrity(connection):
+        return
+    _scan_foreign_key_integrity(connection)
+
 
 
 @timed("schema.integrity_check")
 def _require_sqlite_integrity(connection: sqlite3.Connection) -> None:
-    if connection.execute("PRAGMA integrity_check").fetchone() != ("ok",):
-        raise SubstrateSchemaCompatibilityError("SQLite integrity check failed")
+    from .post_write_health import physical_lifetime
+    scope = physical_lifetime(connection)
+    if scope is not None and scope.require_integrity(connection):
+        return
+    _scan_sqlite_integrity(connection)
+
 
 
 def _schema_expectations(
@@ -793,6 +855,12 @@ def _validate_migration_ledger(connection: sqlite3.Connection, major: object, mi
         "SELECT migration_key,from_major,from_minor,to_major,to_minor,maintenance_id "
         "FROM schema_migration_ledger"
     ).fetchall()
+    from .collective_schema import ledger as collective_ledger
+    rows = collective_ledger(connection, rows)
+    from .proposal_schema import ledger as proposal_ledger
+    rows = proposal_ledger(connection, rows)
+    from .echo_schema import ledger as echo_ledger
+    rows = echo_ledger(connection, rows)
     if (major, minor) == _SCHEMA_V1_VERSION:
         if rows:
             raise SubstrateSchemaCompatibilityError("schema v1 cannot carry an upgrade ledger entry")
@@ -865,23 +933,20 @@ def _execute_statements(connection: sqlite3.Connection, script: str) -> None:
     for statement in _statements(script):
         connection.execute(statement)
 
-# Poison a live owner on any caught schema failure; standard behavior is unchanged.
-from functools import wraps as _wraps
-def _live_schema_boundary(function):
-    @_wraps(function)
-    def checked(connection, *args, **kwargs):
-        from .live_session import current_session
-        session = current_session()
-        try:
-            return function(connection, *args, **kwargs)
-        except BaseException:
-            if session is not None and not session._internal:
-                session.invalidate('schema qualification failed')
-            raise
-    return checked
-open_schema = _live_schema_boundary(open_schema)
-validate_schema = _live_schema_boundary(validate_schema)
-require_current_schema = _live_schema_boundary(require_current_schema)
 from .local_policy import connection_maintenance as _connection_maintenance
 upgrade_schema_v1_to_v1_1 = _connection_maintenance(upgrade_schema_v1_to_v1_1)
 upgrade_schema_v1_1_to_v1_2 = _connection_maintenance(upgrade_schema_v1_1_to_v1_2)
+
+
+@timed("schema.foreign_key_scan")
+def _scan_foreign_key_integrity(connection: sqlite3.Connection) -> None:
+    if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise SubstrateSchemaCompatibilityError("foreign-key structural health check failed")
+
+
+
+@timed("schema.physical_integrity_scan")
+def _scan_sqlite_integrity(connection: sqlite3.Connection) -> None:
+    if connection.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+        raise SubstrateSchemaCompatibilityError("SQLite integrity check failed")
+

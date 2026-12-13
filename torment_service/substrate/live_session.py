@@ -1,9 +1,10 @@
-"""Isolated local-session prototype. Never an authorization cache.
+"""Qualified local/exclusive-host sessions. Never an authorization cache.
 
 The owner retains one RO and one RW core connection. Logical owner, membership,
 scope and eligibility reads still run. Full health/catalog qualification has a
-new session lifetime; unexpected changes poison the session instead of silently
-requalifying it. Only the explicitly opted-in disposable runtime uses this path.
+bounded session lifetime; unexpected changes poison the session instead of
+silently requalifying it. Standard hosts use operation-bounded thread ownership;
+the existing fast-Solo owner retains its original session lifetime.
 """
 from __future__ import annotations
 from contextvars import ContextVar
@@ -208,7 +209,11 @@ class LiveConnection(sqlite3.Connection):
 
 
 class LiveSession:
-    def __init__(self, path, *, expected_core_id=None, home_lock=None, manage_home_lock=True):
+    def __init__(self, path, *, expected_core_id=None, home_lock=None, manage_home_lock=True,
+                 execution_policy='fast-solo'):
+        if execution_policy not in ('standard', 'fast-solo'):
+            raise SubstrateConfigurationError('unsupported retained execution policy')
+        self.execution_policy = execution_policy
         self.path = Path(path).resolve(strict=True)
         self.thread = threading.get_ident()
         self._internal = True
@@ -219,6 +224,7 @@ class LiveSession:
         self._operation_depth = 0
         self._draining = False
         self._on_failure = None
+        self._clean_close_callback = None
         self.cleanup_errors = []
         self.connections = {}
         self.pin = LiveFilePin(self.path)
@@ -257,6 +263,8 @@ class LiveSession:
                     raise SubstrateConfigurationError('live owner core identity differs')
                 self.statistics['full_qualifications'] += 1
             self.version = self._version()
+            self._connection_identities = dict(self.connections)
+            self._write_scope = None
             for mode,c in self.connections.items():
                 sqlite3.Connection.set_authorizer(c,self._authorizer(mode))
             self._internal = False
@@ -279,6 +287,11 @@ class LiveSession:
         def authorize(action, arg1, arg2, database, trigger):
             if self._internal:
                 return sqlite3.SQLITE_OK
+            if (self._write_scope is not None and action in
+                    {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
+                    and (arg1, action) not in self._write_scope):
+                self.invalidate('write outside the active collective publication')
+                return sqlite3.SQLITE_DENY
             # The ordinary chat-step reader deliberately narrows its freshly
             # opened receipt connection to query-only. Preserve that operation
             # boundary on a retained writer, then restore its configured mode
@@ -306,6 +319,37 @@ class LiveSession:
     def require_alive(self):
         if threading.get_ident() != self.thread or self._closed or self.failure:
             raise SubstrateConfigurationError('live session unavailable: '+str(self.failure or 'closed/thread'))
+
+    def require_owned(self):
+        """Cheap identity/capability check; not a mutable database observation."""
+        self.require_alive()
+        if (current_session() is not self or not self.pin._active
+                or self.pin._thread != threading.get_ident() or self.pin.path != self.path
+                or self.engine != (sqlite3.sqlite_version, sqlite3.version, sqlite3.connect)
+                or self.home_lock is not None and self.home_lock.handle is None
+                or set(self.connections) != set(self._connection_identities)
+                or any(self.connections[k] is not c or c._session is not self
+                       for k, c in self._connection_identities.items())):
+            self.invalidate('retained physical connection or owner binding changed')
+            raise SubstrateConfigurationError(self.failure)
+
+    @contextmanager
+    def restrict_writes(self, tables):
+        """Retain STORAGE-01A's lexical SQL write surface on the host connection."""
+        self.require_owned()
+        if self._write_scope is not None:
+            raise SubstrateConfigurationError('nested collective SQL write scope')
+        self._write_scope = {(table, action) for table in tables for action in
+                             (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE)}
+        self._write_scope.add(('operations', sqlite3.SQLITE_INSERT))
+        # Reinstall to invalidate SQLite's prepared authorization decisions.
+        for mode,c in self.connections.items():
+            sqlite3.Connection.set_authorizer(c,self._authorizer(mode))
+        try:yield
+        finally:
+            self._write_scope = None
+            for mode,c in self.connections.items():
+                sqlite3.Connection.set_authorizer(c,self._authorizer(mode))
 
     def invalidate(self, reason):
         self.failure = self.failure or reason
@@ -390,7 +434,7 @@ class LiveSession:
         if self._internal:
             return
         try:
-            self.require_alive()
+            self.require_owned()
             self.statistics['guards'] += 1
             if self.home_lock is not None and self.home_lock.handle is None:
                 raise SubstrateConfigurationError('home ownership was lost')
@@ -431,6 +475,13 @@ class LiveSession:
         c._leases += 1
         self.statistics['borrows_'+mode] += 1
         return c
+
+    def on_clean_close(self, callback):
+        """Publish host state only after terminal qualification, while resources are held."""
+        self.guard()
+        if self._operation_depth or any(c._leases for c in self.connections.values()) or self._clean_close_callback is not None:
+            raise SubstrateConfigurationError('clean-close publication requires an idle qualified session')
+        self._clean_close_callback = callback
 
     def close(self, *, release_lock=None):
         if threading.get_ident()!=self.thread:
@@ -475,6 +526,9 @@ class LiveSession:
             finally:
                 fresh.close()
             if audit_error is not None:raise audit_error
+            callback, self._clean_close_callback = self._clean_close_callback, None
+            if callback is not None:
+                callback()
         except BaseException as exc:
             error = exc
             self.invalidate('terminal qualification failed')

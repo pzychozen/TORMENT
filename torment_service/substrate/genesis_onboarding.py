@@ -42,8 +42,12 @@ def _require(condition, message):
 _DECLARATION_FIELDS = "data_root_identity workspace agent character profile_choice representation_lane"
 
 
-def _declaration_fields(version):
-    return _DECLARATION_FIELDS if version == 1 else "data_root_identity workspace agents profile_choice representation_lane"
+def _declaration_fields(version, value=None):
+    fields = _DECLARATION_FIELDS if version == 1 else "data_root_identity workspace agents profile_choice representation_lane"
+    for option in ("seed_crystal_enabled", "motif_memory_enabled"):
+        if value is not None and option in value:
+            fields += " " + option
+    return fields
 
 
 def _operation_key(value):
@@ -79,13 +83,14 @@ def _expanded_payload(value, id_factory, timestamp):
             representation_lane=value["representation_lane"]))
     allocation.update(namespace_keys=namespace_keys, runtime_scope_plans=plans)
     return dict(contract=g.GenesisIntent.CONTRACT, version=value["version"], origin=g.GenesisIntent.ORIGIN,
-        operation_key=key, **{name: value[name] for name in _declaration_fields(value["version"]).split()}, allocations=allocation,
+        operation_key=key, **{name: value[name] for name in _declaration_fields(value["version"], value).split()}, allocations=allocation,
         creation_facts=dict(workspace_created_ts=timestamp, identity_created_ts=timestamp,
             character_created_ts=timestamp if any(a["character"]["mode"] == "ENABLED" for a in agents) else None))
 
 
 class NativeGenesisOnboardingRequest(g.GenesisPayload):
     CONTRACT = "TORMENT_NATIVE_GENESIS_ONBOARDING_REQUEST"
+    OPTIONAL_KEYS = "seed_crystal_enabled motif_memory_enabled"
     VERSION = 1
     KEYS = "contract version " + _DECLARATION_FIELDS
 
@@ -126,7 +131,8 @@ class NativeGenesisOnboardingRequestV2(NativeGenesisOnboardingRequest):
         # already be canonical, and ordered_domains retains its v1 meaning.
         import json
         value = json.loads(self._canonical_payload, object_pairs_hook=g._unique_object)
-        g.exact_object(value, self.KEYS, "v2 onboarding request")
+        optional = " ".join(key for key in self.OPTIONAL_KEYS.split() if key in value)
+        g.exact_object(value, self.KEYS + " " + optional, "v2 onboarding request")
         agents = value["agents"]
         g.require(isinstance(agents, list) and bool(agents), "agents must be a nonempty array")
         for agent in agents:
@@ -141,7 +147,7 @@ def request_from_intent(intent):
     _require(isinstance(intent, g.GenesisIntent), "typed expanded GenesisIntent required")
     value = intent.payload()
     request = NativeGenesisOnboardingRequest.from_payload(dict(contract=NativeGenesisOnboardingRequest.CONTRACT,
-        version=value["version"], **{name: value[name] for name in _declaration_fields(value["version"]).split()}))
+        version=value["version"], **{name: value[name] for name in _declaration_fields(value["version"], value).split()}))
     _require(intent.operation_key == request.operation_key, "intent operation identity differs from its operator declaration")
     return request
 

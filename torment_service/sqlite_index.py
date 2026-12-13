@@ -21,6 +21,8 @@ import json
 import logging
 import os
 import sqlite3
+from functools import wraps
+from threading import RLock
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -161,6 +163,15 @@ CREATE TABLE IF NOT EXISTS index_meta (
 # IndexManager
 # ---------------------------------------------------------------------------
 
+def _serialized_connection(method):
+    """Serialize sidecar operations and shutdown across ASGI request threads."""
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with self._connection_lock:
+            return method(self, *args, **kwargs)
+    return call
+
+
 class IndexManager:
     """SQLite sidecar index for one agent's memory.
 
@@ -177,13 +188,15 @@ class IndexManager:
         os.makedirs(_safe_dir, exist_ok=True)
         self.index_dir = _safe_dir
         self.db_path = _child_path(self.index_dir, "memory_index.sqlite")
+        self._connection_lock = RLock()
         self._conn: Optional[sqlite3.Connection] = None
         self._init_db()
 
+    @_serialized_connection
     def _init_db(self) -> None:
         """Open database and create tables if needed."""
         try:
-            self._conn = sqlite3.connect(self.db_path, timeout=5.0)
+            self._conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(_SCHEMA_DDL)
@@ -205,6 +218,7 @@ class IndexManager:
             self._conn = None
 
     @property
+    @_serialized_connection
     def available(self) -> bool:
         return self._conn is not None
 
@@ -214,6 +228,7 @@ class IndexManager:
     def close_checked(self) -> None:
         self._close(checked=True)
 
+    @_serialized_connection
     def _close(self, *, checked: bool) -> None:
         if self._conn:
             try:
@@ -230,6 +245,7 @@ class IndexManager:
     # Safe execute wrapper — all writes go through here
     # ------------------------------------------------------------------
 
+    @_serialized_connection
     def _safe_execute(self, sql: str, params: tuple = ()) -> bool:
         """Execute SQL safely. Returns True on success, False on failure."""
         if not self._conn:
@@ -242,6 +258,7 @@ class IndexManager:
             logger.warning("SQLite write failed: %s — %s", sql[:80], e)
             return False
 
+    @_serialized_connection
     def _safe_executemany(self, sql: str, param_list: List[tuple]) -> bool:
         if not self._conn or not param_list:
             return False
@@ -253,6 +270,7 @@ class IndexManager:
             logger.warning("SQLite executemany failed: %s — %s", sql[:80], e)
             return False
 
+    @_serialized_connection
     def _safe_query(self, sql: str, params: tuple = ()) -> List[sqlite3.Row]:
         if not self._conn:
             return []
@@ -264,6 +282,7 @@ class IndexManager:
             logger.warning("SQLite query failed: %s — %s", sql[:80], e)
             return []
 
+    @_serialized_connection
     def trajectory_cache_status(self) -> Dict[str, str]:
         """Describe the non-authoritative trajectory-cache schema as found."""
         if not self._conn:
@@ -282,6 +301,7 @@ class IndexManager:
         except sqlite3.Error:
             return {"status": "unavailable", "schema": "unknown"}
 
+    @_serialized_connection
     def _recreate_trajectory_tables(self) -> None:
         """Recreate only the disposable trajectory cache during a rebuild."""
         if not self._conn:
@@ -696,6 +716,7 @@ class IndexManager:
     # Rebuild from canonical sources
     # ------------------------------------------------------------------
 
+    @_serialized_connection
     def clear_all(self) -> None:
         """Drop all data from the index (keeps schema)."""
         if not self._conn:

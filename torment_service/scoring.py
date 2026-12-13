@@ -214,6 +214,7 @@ def compute_continuity_bonuses(
     ctx: ContinuityContext,
     *,
     is_tool_result: bool = False,
+    motif_memory_enabled: bool = True,
 ) -> ContinuityResult:
     """Compute all continuity-related type_bonus adjustments for a hit.
 
@@ -243,7 +244,8 @@ def compute_continuity_bonuses(
         r.self_thread_bonus = ctx.self_thread_bonus_val
 
     # --- Identity-anchor bonus ---
-    if mtype == "identity_anchor":
+    from .motif_options import is_motif_anchor
+    if mtype == "identity_anchor" and (motif_memory_enabled or not is_motif_anchor(hit)):
         _ab = ctx.anchor_base_bonus
         # Top-k dominance cap: reduce bonus for non-top anchors
         if ctx.workspace_id and ctx.anchor_topk > 0:

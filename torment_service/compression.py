@@ -880,6 +880,9 @@ def try_compress(
     tri_mod: dict,
     step: int,
     workspace_id: str = "default",
+    *,
+    executor_factory=CompressionExecutor,
+    coherence_field_fn=None,
 ) -> Optional[CompressionEvent]:
     """Called from fabric.ingest() after checkpoint phase.
 
@@ -925,23 +928,46 @@ def try_compress(
     # Get or create deep store
     deep_store = _get_or_create_deep_store(fabric_instance, agent_id, workspace_id)
 
-    # Load motifs for coherence field
-    coherence_field = None
-    try:
-        motifs_path = _find_motifs_path(fabric_instance, agent_id, workspace_id)
-        if motifs_path and os.path.exists(motifs_path):
-            with open(motifs_path, "r", encoding="utf-8") as f:
-                motifs_data = json.load(f)
-            if isinstance(motifs_data, dict):
-                motifs_data = motifs_data.get("motifs", [])
-            coherence_field = compute_coherence_field(motifs_data)
-    except Exception as exc:
-        logger.debug("coherence field unavailable: %s", exc)
+    memberships = {}
+    if coherence_field_fn is not None:
+        coherence_field = coherence_field_fn()
+    else:
+        # Read the real domain catalog and qualify each private source. The
+        # native path supplies its existing frozen projection above unchanged.
+        coherence_field = None
+        try:
+            from .motif_runtime import LegacyMotifRuntimeAdapter
+            workspace = getattr(fabric_instance, 'workspaces', {}).get(workspace_id)
+            if workspace is not None:
+                coherence_field = []
+                for domain, registry in workspace.motif_regs.items():
+                    coherence_field.extend(compute_coherence_field(LegacyMotifRuntimeAdapter(registry).project_coherence_field_rows()))
+                    for eid, ids in registry.current_memberships(graph, scope='private', qualifier=agent_id).items():
+                        memberships.setdefault(eid, []).extend((domain, mid) for mid in ids)
+        except Exception as exc:
+            logger.debug("qualified legacy motif field unavailable: %s", exc)
+        try:
+            motifs_path = _find_motifs_path(fabric_instance, agent_id, workspace_id)
+            if coherence_field is None and motifs_path and os.path.exists(motifs_path):
+                with open(motifs_path, "r", encoding="utf-8") as f:
+                    motifs_data = json.load(f)
+                if isinstance(motifs_data, dict):
+                    motifs_data = motifs_data.get("motifs", [])
+                coherence_field = compute_coherence_field(motifs_data)
+        except Exception as exc:
+            logger.debug("coherence field unavailable: %s", exc)
 
     # Build node list from graph entities
     nodes = []
     for eid, ent in graph.entities.items():
         payload = dict(ent.payload or {})
+        identities = list(dict.fromkeys(memberships.get(int(eid), ())))
+        ids = [mid for domain, mid in identities]
+        if not payload.get('motif_id'):
+            if len(identities) == 1 and sum(row.get('motif_id') == ids[0] for row in (coherence_field or ())) == 1:
+                payload['motif_id'] = ids[0]
+            elif identities:
+                logger.warning('compression motif geometry remains unresolved for private %s/%s EID %s: %s', workspace_id, agent_id, eid, identities)
         nodes.append({
             "eid": int(eid),
             "born_step": int(getattr(ent, "born_step", 0) or 0),
@@ -973,7 +999,7 @@ def try_compress(
     router.route_all(candidates, step)
 
     # Execute
-    executor = CompressionExecutor(graph, deep_store)
+    executor = executor_factory(graph, deep_store)
     event = executor.execute(candidates, step, trigger)
 
     # Record compression in detector for cooldown tracking (Proposal A)
@@ -995,6 +1021,9 @@ def check_hard_cap(
     agent_id: str,
     step: int,
     workspace_id: str = "default",
+    *,
+    executor_factory=CompressionExecutor,
+    coherence_field_fn=None,
 ) -> Optional[CompressionEvent]:
     """Last-resort safety net: if memory count exceeds HARD_CAP, force-compress.
 
@@ -1041,7 +1070,7 @@ def check_hard_cap(
     router = CompressionRouter()
     router.route_all(candidates, step)
 
-    executor = CompressionExecutor(graph, deep_store)
+    executor = executor_factory(graph, deep_store)
     event = executor.execute(candidates, step, "hard_cap")
 
     _log_compression_event(fabric_instance, agent_id, event, workspace_id)

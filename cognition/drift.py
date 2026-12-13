@@ -100,6 +100,8 @@ def make_live_drift_check(fabric_instance) -> "DriftCheckFn":
             # Import here to avoid circular dependency at module load time
             from torment_service.character import measure_drift
 
+            if getattr(fabric_instance, "native_mode", False):
+                return _raw_to_drift_report(fabric_instance.measure_character_drift(workspace_id, agent_id))
             ws = fabric_instance.get_workspace(workspace_id)
             ident = fabric_instance.create_agent(workspace_id, agent_id)
 

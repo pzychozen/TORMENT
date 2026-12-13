@@ -8,6 +8,7 @@ and credentials never cross this boundary.
 """
 
 from __future__ import annotations
+from .native_retention_contract import deployment_profile_from_payload
 
 import argparse
 from dataclasses import dataclass
@@ -358,7 +359,7 @@ def _root_v2_evidence_status(
         )
         if record is None:
             return False, False
-        stored_profile = QualifiedDeploymentProfile(**record.effective_profile_payload)
+        stored_profile = deployment_profile_from_payload(record.effective_profile_payload)
         scope_digest = root_runtime_scope_plan_digest(
             record.runtime_scope_plans, record.target_representation_lane,
         )

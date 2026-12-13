@@ -121,6 +121,7 @@ def open_existing_native_core_connection(
     *,
     busy_timeout_ms: int = DEFAULT_EXISTING_CORE_BUSY_TIMEOUT_MS,
     runtime_policy: RuntimeQualificationPolicy | None = None,
+    _post_write_pin: object | None = None,
 ) -> QualifiedExistingCoreConnection:
     """Open one already-existing, current native core without creating it.
 
@@ -136,9 +137,9 @@ def open_existing_native_core_connection(
     if session is not None and not session._internal:
         from .runtime_qualification import require_live_runtime_policy
         require_live_runtime_policy(runtime_policy)
-        if busy_timeout_ms != DEFAULT_EXISTING_CORE_BUSY_TIMEOUT_MS:
-            raise SubstrateConfigurationError('local owner cannot change connection policy')
-        borrowed = session.borrow(path, 'rw')
+        if busy_timeout_ms != DEFAULT_EXISTING_CORE_BUSY_TIMEOUT_MS or _post_write_pin is not None:
+            raise SubstrateConfigurationError("live owner cannot change connection policy")
+        borrowed = session.borrow(path, "rw")
         if borrowed is not None:
             try:
                 require_current_schema(borrowed)
@@ -147,17 +148,36 @@ def open_existing_native_core_connection(
                 raise
             return QualifiedExistingCoreConnection(borrowed, session.qualification, path)
     qualification = qualify_runtime(policy=runtime_policy)
+    connection_options = {}
+    from .post_write_health import physical_connection_scope, IntegrityConnection
+    physical = physical_connection_scope(path) if _post_write_pin is None else None
+    if physical is not None:
+        connection_options['factory'] = IntegrityConnection
+    if _post_write_pin is not None:
+        # Experimental private post-write path only. The pin is acquired before
+        # SQLite opens, so the verified Windows file cannot be substituted
+        # between identity acquisition and binding this exact connection.
+        from .post_write_health import PostWriteHealthConnection, WindowsCoreFilePin
+        if type(_post_write_pin) is not WindowsCoreFilePin:
+            raise SubstrateConfigurationError("post-write file pin must be explicitly verified")
+        _post_write_pin.verify_path(path)
+        connection_options["factory"] = PostWriteHealthConnection
     try:
         connection = sqlite_connect(
             f"{path.as_uri()}?mode=rw",
             uri=True,
             isolation_level=None,
             check_same_thread=True,
+            **connection_options,
         )
     except sqlite3.Error as exc:
         raise SubstrateConnectionError("unable to open the existing native core") from exc
     try:
+        if _post_write_pin is not None:
+            _post_write_pin.bind(connection)
         _configure_connection(connection, busy_timeout_ms=busy_timeout_ms)
+        if physical is not None:
+            physical.bind(connection)
         require_current_schema(connection)
     except Exception:
         connection.close()

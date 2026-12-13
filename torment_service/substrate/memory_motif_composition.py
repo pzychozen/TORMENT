@@ -128,8 +128,11 @@ class NativeMemoryMotifCompositionRequest:
     prior_tension: float = 0.0
     qualified_link_intents: tuple[QualifiedCompatibilityLinkIntent, ...] | list[QualifiedCompatibilityLinkIntent] = ()
     unresolved_link_references: tuple[UnresolvedLegacyLinkReference, ...] | list[UnresolvedLegacyLinkReference] = ()
+    motif_memory_enabled: bool = True
 
     def __post_init__(self) -> None:
+        if type(self.motif_memory_enabled) is not bool:
+            raise ValueError("motif_memory_enabled must be Boolean")
         for field_name in (
             "legacy_source_namespace_id", "memory_identity_namespace_id",
             "semantic_scope_id", "motif_alias_namespace_id",
@@ -303,7 +306,7 @@ class NativeMemoryMotifCompositionService:
             stored = json.loads(existing[1])
         except (TypeError, json.JSONDecodeError) as exc:
             raise SubstrateInvariantViolation("existing A3C2 operation intent is malformed") from exc
-        if stored.get("request_retry_contract") != _request_retry_contract(request):
+        if canonical_intent_text(stored.get("request_retry_contract")) != canonical_intent_text(_request_retry_contract(request)):
             raise SubstrateIdempotencyConflict("idempotency intent differs")
         recovered = self._result_for_operation(existing[0])
         if recovered is None:
@@ -368,7 +371,7 @@ class NativeMemoryMotifCompositionService:
         ).fetchone()
         if existing is not None:
             stored = json.loads(existing[1])
-            if stored.get("request_retry_contract") != _request_retry_contract(request):
+            if canonical_intent_text(stored.get("request_retry_contract")) != canonical_intent_text(_request_retry_contract(request)):
                 raise SubstrateIdempotencyConflict("idempotency intent differs")
             # A split's partition is part of its durable semantic result.  It
             # cannot be recovered from a changed catalog witness under the
@@ -1411,6 +1414,7 @@ def _request_retry_contract(request: NativeMemoryMotifCompositionRequest) -> dic
     """All caller-provided semantic inputs, excluding read-time catalog state."""
     raw = np.asarray(request.incoming_embedding, dtype=np.float32)
     return {
+        **({"motif_memory_enabled": False} if not request.motif_memory_enabled else {}),
         "memory": {
             "legacy_source_namespace_id": str(request.legacy_source_namespace_id),
             "identity_namespace_id": str(request.memory_identity_namespace_id),

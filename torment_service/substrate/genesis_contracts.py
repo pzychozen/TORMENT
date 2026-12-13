@@ -141,6 +141,7 @@ class GenesisPayload:
 
     _canonical_payload: str
     KEYS: ClassVar[str]
+    OPTIONAL_KEYS: ClassVar[str] = ""
 
     def __post_init__(self) -> None:
         require(type(self._canonical_payload) is str, "canonical payload must be JSON text")
@@ -149,7 +150,8 @@ class GenesisPayload:
         except (ValueError, TypeError, RecursionError) as exc:
             raise GenesisContractError("malformed Genesis JSON") from exc
         _json_value(value)
-        self.validate(exact_object(value, self.KEYS, type(self).__name__))
+        optional = " ".join(key for key in self.OPTIONAL_KEYS.split() if isinstance(value, dict) and key in value)
+        self.validate(exact_object(value, self.KEYS + " " + optional, type(self).__name__))
         from .deployment_types import canonical_json
         object.__setattr__(self, "_canonical_payload", canonical_json(value))
 
@@ -334,6 +336,7 @@ class GenesisIntent(GenesisPayload):
     CONTRACT = "TORMENT_NATIVE_GENESIS_INTENT"
     VERSION = 1
     ORIGIN = "NATIVE_GENESIS"
+    OPTIONAL_KEYS = "seed_crystal_enabled motif_memory_enabled"
     KEYS = ("contract version origin operation_key data_root_identity workspace agent character "
             "profile_choice representation_lane allocations creation_facts")
 
@@ -360,6 +363,10 @@ class GenesisIntent(GenesisPayload):
         require(value["contract"] == cls.CONTRACT and type(value["version"]) is int and
                 value["version"] == cls.VERSION and value["origin"] == cls.ORIGIN,
                 "unsupported Genesis intent discriminator")
+        if "seed_crystal_enabled" in value:
+            require(type(value["seed_crystal_enabled"]) is bool, "seed_crystal_enabled must be boolean")
+        if "motif_memory_enabled" in value:
+            require(type(value["motif_memory_enabled"]) is bool, "motif_memory_enabled must be boolean")
         operation_key(value["operation_key"])
         text(value["data_root_identity"], "data_root_identity")
         workspace = exact_object(value["workspace"], "workspace_id ordered_domains", "workspace")
@@ -374,9 +381,12 @@ class GenesisIntent(GenesisPayload):
             validate_initial_agent({k: v for k, v in agent.items() if k != "character"}, agent["character"], domains)
         by_agent = {agent["agent_id"]: agent for agent in agents}
         enabled = any(agent["character"]["mode"] == "ENABLED" for agent in agents)
-        profile = exact_object(value["profile_choice"], "compression_enabled deep_memory_enabled representation_provider representation_model representation_dimension", "profile_choice")
-        require(profile["compression_enabled"] is False and profile["deep_memory_enabled"] is False,
-                "Genesis requires compression and deep memory disabled")
+        from .native_retention_contract import validate_genesis_profile_choice
+        from .errors import DeploymentAuthorityError
+        try:
+            profile = validate_genesis_profile_choice(value["profile_choice"])
+        except (ValueError,DeploymentAuthorityError) as exc:
+            raise GenesisContractError(str(exc)) from exc
         lane = GenesisRepresentationLane.from_payload(value["representation_lane"]).payload()
         for profile_key, lane_key in (("representation_provider", "provider"), ("representation_model", "model"), ("representation_dimension", "dimension")):
             require(type(profile[profile_key]) is type(lane[lane_key]) and profile[profile_key] == lane[lane_key], "profile choice and lane disagree")
@@ -630,6 +640,7 @@ class GenesisSeedCompletion(GenesisPayload):
 
 class GenesisCompletedSeed(GenesisSeedCompletion):
     KEYS = "mode status definition_digest source_operation_key source_intent_digest result_digest seed_eids seed_motif_id representation_ids"
+    OPTIONAL_KEYS = "motif_memory_enabled"
 
     @classmethod
     def from_payload(cls, value: object):
@@ -641,7 +652,11 @@ class GenesisCompletedSeed(GenesisSeedCompletion):
         for key in ("definition_digest", "source_intent_digest", "result_digest"):
             digest(value[key], key)
         operation_key(value["source_operation_key"])
-        text(value["seed_motif_id"], "seed_motif_id")
+        if "motif_memory_enabled" in value:
+            require(value["motif_memory_enabled"] is False, "optional motif completion marker must be false")
+            require(value["seed_motif_id"] == "", "motif OFF seed must not claim a motif")
+        else:
+            text(value["seed_motif_id"], "seed_motif_id")
         for key in ("seed_eids", "representation_ids"):
             entries = value[key]
             require(isinstance(entries, list) and bool(entries), f"{key} must be nonempty")

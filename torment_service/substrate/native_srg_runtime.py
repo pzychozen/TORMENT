@@ -7,6 +7,8 @@ the next legitimate memory successor operation.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import json
@@ -144,6 +146,27 @@ class NativeSRGProcessState:
         self._lock = threading.RLock()
         self._overlays: dict[tuple[UUID, UUID, int], _NativeSRGOverlay] = {}
         self._observed_revisions: dict[tuple[UUID, UUID, int], UUID] = {}
+        # R10: recovery ownership, separate from the call-indexed collision law.
+        # No DB handle or durable checkpoint is added; lost live state remains lost.
+        self._public_operation: ContextVar[str | None] = ContextVar("native_public_srg_operation", default=None)
+        self._public_collisions: dict[tuple[UUID, UUID, str], dict[str, Any]] = {}
+
+    @contextmanager
+    def public_operation(self, native_operation_key: str):
+        if not isinstance(native_operation_key, str) or not native_operation_key:
+            raise ValueError("native public SRG operation requires its operation key")
+        token = self._public_operation.set(native_operation_key)
+        try:
+            yield
+        finally:
+            self._public_operation.reset(token)
+
+    def complete_public_operation(self, native_operation_key: str) -> None:
+        with self._lock:
+            for key in tuple(self._public_collisions):
+                if key[2] == native_operation_key:
+                    del self._public_collisions[key]
+
 
     def observe(
         self, *, core_id: UUID, namespace: UUID, eid: int, revision_id: UUID
@@ -264,24 +287,63 @@ class NativeSRGTransientRuntime(SRGTransientRuntimePort):
         incoming_state: Mapping[str, Any],
         incoming_report: Mapping[str, Any],
     ) -> None:
+        if self.resume_public_collision():
+            return
         existing_source, existing_overlay = self._observe_current(existing)
         incoming_source, _ = self._observe_current(incoming)
-        self._process_state.set_overlay(
-            core_id=self._core_id,
-            namespace=self._namespace,
-            eid=existing.eid,
-            revision_id=existing_source.revision_id,
-            srg_state=existing_state,
-            collision_report=None if existing_overlay is None else existing_overlay.collision_report,
-        )
-        self._process_state.set_overlay(
-            core_id=self._core_id,
-            namespace=self._namespace,
-            eid=incoming.eid,
-            revision_id=incoming_source.revision_id,
-            srg_state=incoming_state,
-            collision_report=incoming_report,
-        )
+        # The old report belongs to the existing memory; this new encounter's
+        # report belongs to incoming. Match legacy live-payload preservation.
+        old_report = (existing_source.payload.get("srg_collision")
+                      if existing_overlay is None else existing_overlay.collision_report)
+        updates = tuple(dict(
+            core_id=self._core_id, namespace=self._namespace, eid=eid,
+            revision_id=revision, srg_state=_freeze_mapping(state, field="collision state"),
+            collision_report=None if report is None else _freeze_mapping(report, field="collision report"),
+        ) for eid, revision, state, report in (
+            (existing.eid, existing_source.revision_id, existing_state, old_report),
+            (incoming.eid, incoming_source.revision_id, incoming_state, incoming_report),
+        ))
+        operation = self._process_state._public_operation.get()
+        if operation is None:
+            # Direct administration remains a legitimate new collision call.
+            for update in updates:
+                self._process_state.set_overlay(**update)
+            return
+        key = (self._core_id, self._namespace, operation)
+        with self._process_state._lock:
+            self._process_state._public_collisions[key] = dict(updates=updates, complete=False)
+            self.resume_public_collision()
+
+    def resume_public_collision(self) -> bool:
+        """Finish a frozen pair or skip an applied public effect; never a step gate.
+
+        Absolute successor overlays are frozen before either write. If a live
+        interruption occurs between writes, repeating the first absolute value
+        is harmless and the genuinely unfinished second value is completed.
+        """
+        operation = self._process_state._public_operation.get()
+        if operation is None:
+            return False
+        key = (self._core_id, self._namespace, operation)
+        with self._process_state._lock:
+            progress = self._process_state._public_collisions.get(key)
+            if progress is None:
+                return False
+            if progress["complete"]:
+                return True
+            # Validate both original witnesses before resuming either member.
+            for update in progress["updates"]:
+                source = self._current_eid(update["eid"])
+                if source.revision_id != update["revision_id"]:
+                    raise SubstrateInvariantViolation("pending SRG collision source changed")
+                self._process_state.observe(
+                    core_id=self._core_id, namespace=self._namespace,
+                    eid=update["eid"], revision_id=source.revision_id,
+                )
+            for update in progress["updates"]:
+                self._process_state.set_overlay(**update)
+            progress["complete"] = True
+            return True
 
     def prepare_successor_materialization(
         self,

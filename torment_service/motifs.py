@@ -1,8 +1,9 @@
 # motifs.py  (auto-split motif sub-basins patch)
 from __future__ import annotations
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from typing import Any, Dict, List, Optional, Tuple
 import os, json, time
+from pathlib import Path
 import numpy as np
 
 from .embedding_store import (
@@ -12,6 +13,7 @@ from .embedding_store import (
     _child_path,
 )
 from .pathing import safe_slug
+from .legacy_motif_sources import LegacyMotifSources
 from .motif_decision import (
     MotifDecisionPolicy,
     MotifReadModel,
@@ -43,9 +45,23 @@ class Motif:
     stability_score: float
     created_ts: int
     last_active_ts: int
+    member_sources: List[Any] = field(default_factory=list)
 
     def centroid_np(self) -> np.ndarray:
         return np.asarray(self.centroid, dtype=np.float32)
+
+class _SourceBoundRegistry:
+    """Carry an existing writer's graph through unchanged legacy consumers."""
+    def __init__(self, registry, graph):
+        self._registry, self._graph = registry, graph
+
+    def __getattr__(self, name):
+        return getattr(self._registry, name)
+
+    def attach_or_create(self, *args, **kwargs):
+        kwargs['source_graph'] = self._graph
+        return self._registry.attach_or_create(*args, **kwargs)
+
 
 class MotifRegistry:
     GRAVITY_STRENGTH_W = 0.10
@@ -65,6 +81,7 @@ class MotifRegistry:
         domain_id: str,
         shard_reader: Optional[EmbeddingShardReader] = None,
         entity_payload_fn: Optional[Any] = None,
+        qualified_members: bool = False,
     ) -> None:
         self.workspace_id = safe_slug(workspace_id, "workspace_id")
         self.domain_id = safe_slug(domain_id, "domain_id")
@@ -85,6 +102,8 @@ class MotifRegistry:
         self._shard_reader = shard_reader
         # Callable: entity_payload_fn(eid) -> dict or None  (for embedding_ref lookup)
         self._entity_payload_fn = entity_payload_fn
+        self._qualified_members = qualified_members
+        self.sources = LegacyMotifSources(self.data_dir, self.workspace_id, self.domain_id)
         self._load()
 
     def _guard(self, path: str) -> str:
@@ -123,6 +142,7 @@ class MotifRegistry:
                 centroid=list(md.get("centroid", [])),
                 strength=float(md.get("strength", 0.1)),
                 members=list(md.get("members", [])),
+                member_sources=list(md.get("member_sources", [None] * len(md.get("members", [])))), 
                 contributing_agents=list(md.get("contributing_agents", [])),
                 stability_score=float(md.get("stability_score", 0.5)),
                 created_ts=int(md.get("created_ts", _now_ts())),
@@ -231,10 +251,51 @@ class MotifRegistry:
         except Exception:
             return None
 
+    def for_source_graph(self, graph):
+        return _SourceBoundRegistry(self, graph)
+
+    def source_reference(self, graph, eid: int):
+        return self.sources.bind(graph, eid)
+
+    def _member_sources(self, m: Motif):
+        if not m.member_sources:
+            return [None] * len(m.members)
+        if len(m.member_sources) != len(m.members):
+            return [None] * len(m.members)  # retain malformed historical rows, never zip/truncate
+        return m.member_sources
+
+    def _member_vector(self, m: Motif, index: int):
+        eid = int(m.members[index])
+        source = self._member_sources(m)[index]
+        if source is not None:
+            vector = self.sources.vector(source, eid)
+            return None if vector is None else _unit(vector)
+        if self._qualified_members:
+            return None
+        return self._member_embedding(eid)  # standalone historical fixtures only
+
+    def current_memberships(self, graph, *, scope: str, qualifier: str):
+        result = {}
+        for mid, motif in self.motifs.items():
+            for eid, ref in zip(motif.members, self._member_sources(motif)):
+                if not isinstance(ref, dict) or ref.get('scope') != scope or ref.get('qualifier') != qualifier:
+                    continue
+                ent = graph.entities.get(int(eid))
+                if ent is None or self.sources.resolve(ref, int(eid)) is None:
+                    continue
+                if not self.sources._matches(ref, dict(born_step=ent.born_step, payload=ent.payload)):
+                    continue
+                if Path(graph.data_dir).resolve() != self.sources._path(scope, qualifier):
+                    continue
+                ids = result.setdefault(int(eid), [])
+                if mid not in ids:
+                    ids.append(mid)
+        return result
+
     def _motif_radius(self, m: Motif) -> float:
         return motif_radius_from_member_vectors(
             m.centroid,
-            (self._member_embedding(eid) for eid in m.members),
+            (self._member_vector(m, i) for i in range(len(m.members))),
         )
 
     def _two_means_split(self, X: np.ndarray, seed_a: int, seed_b: int, iters: int = 12) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -255,8 +316,13 @@ class MotifRegistry:
         m = self.motifs.get(motif_id)
         if m is None:
             return None
+        vectors = [self._member_vector(m, i) for i in range(len(m.members))]
+        # A split must not erase unresolved original memberships. The numerical
+        # policy is unchanged; incomplete qualified source evidence cannot publish.
+        if self._qualified_members and any(v is None for v in vectors):
+            return None
         split = decide_motif_auto_split(
-            ((int(eid), self._member_embedding(eid)) for eid in m.members),
+            ((i, v) for i, v in enumerate(vectors)),
             m.centroid_np(),
             enabled=self.AUTO_SPLIT_ENABLE,
             min_members=self.AUTO_SPLIT_MIN_MEMBERS,
@@ -270,10 +336,14 @@ class MotifRegistry:
         child_mid = self._next_motif_id(prefix=f"{m.motif_id}_split")
         child_label = f"{m.label} sub-basin"
 
-        members0 = list(split.parent_members)
-        members1 = list(split.child_members)
+        sources = self._member_sources(m)
+        members0 = [m.members[i] for i in split.parent_members]
+        members1 = [m.members[i] for i in split.child_members]
+        sources0 = [sources[i] for i in split.parent_members]
+        sources1 = [sources[i] for i in split.child_members]
 
         m.members = members0
+        m.member_sources = sources0
         m.centroid = list(split.parent_centroid)
         m.strength = float(max(0.18, min(1.0, 0.12 + 0.88 * (1.0 - np.exp(-len(m.members) / 24.0)))))
         m.last_active_ts = _now_ts()
@@ -285,6 +355,7 @@ class MotifRegistry:
             centroid=list(split.child_centroid),
             strength=float(max(0.15, min(1.0, 0.12 + 0.88 * (1.0 - np.exp(-len(members1) / 24.0))))),
             members=members1,
+            member_sources=sources1,
             contributing_agents=list(m.contributing_agents),
             stability_score=float(m.stability_score),
             created_ts=_now_ts(),
@@ -310,7 +381,9 @@ class MotifRegistry:
         agent_id: str,
         summary: str,
         attach_threshold: float = 0.72,
+        source_graph: Any = None,
     ) -> Tuple[List[str], Optional[str]]:
+        source = self.source_reference(source_graph, memory_eid) if source_graph is not None else None
         decision = decide_attach_or_create(
             tuple(self._read_model(motif) for motif in self.motifs.values()),
             embedding,
@@ -320,11 +393,14 @@ class MotifRegistry:
 
         if decision.kind == "ATTACH_EXISTING":
             m = self.motifs[decision.selected.runtime_motif_id]
+            if m.member_sources and len(m.member_sources) != len(m.members):
+                raise ValueError("motif source/member alignment is unresolved")
             next_state = realize_attach_next_state(
                 decision, agent_id=agent_id, last_active_ts=_now_ts()
             )
             m.centroid = list(next_state.centroid)
             # Legacy list semantics intentionally remain append-only, including repeats.
+            m.member_sources = list(self._member_sources(m)) + [source]
             m.members.append(int(memory_eid))
             m.contributing_agents = list(next_state.contributing_agents)
             m.strength = next_state.strength
@@ -369,6 +445,7 @@ class MotifRegistry:
             centroid=list(next_state.centroid),
             strength=next_state.strength,
             members=[int(memory_eid)],
+            member_sources=[source],
             contributing_agents=list(next_state.contributing_agents),
             stability_score=next_state.stability_score,
             created_ts=next_state.created_ts,
@@ -446,7 +523,18 @@ class MotifRegistry:
                 wa = max(1e-6, float(keep.strength)); wb = max(1e-6, float(drop.strength))
                 newc = _unit((ca * wa + cb * wb) / (wa + wb))
                 keep.centroid = newc.tolist()
-            keep.members = sorted(list(set(keep.members + drop.members)))
+            # Preserve the supported union by source identity. Bare historical
+            # entries stay bare; equal EIDs from different graphs are not duplicates.
+            pairs = list(zip(keep.members, self._member_sources(keep))) + list(zip(drop.members, self._member_sources(drop)))
+            unique = {}
+            for eid, ref in pairs:
+                key = (int(eid), json.dumps(ref, sort_keys=True))
+                unique.setdefault(key, (eid, ref))
+            # Preserve the original EID sort; equal local IDs retain the
+            # existing keep-then-drop occurrence order, not an owner ranking.
+            ordered = sorted(unique.values(), key=lambda pair: int(pair[0]))
+            keep.members = [eid for eid, ref in ordered]
+            keep.member_sources = [ref for eid, ref in ordered]
             keep.contributing_agents = sorted(list(set(keep.contributing_agents + drop.contributing_agents)))
             keep.strength = float(min(1.0, keep.strength + 0.5 * drop.strength))
             keep.last_active_ts = _now_ts()

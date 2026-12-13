@@ -304,13 +304,19 @@ class CharacterBaselineDispositionOwner:
         self._record_complete(receipt)
         return receipt
 
-    def _connection(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(self._database, timeout=30.0, isolation_level=None)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA synchronous=FULL")
-        connection.execute("PRAGMA foreign_keys=ON")
-        return connection
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA foreign_keys=ON")
+            # sqlite's own context handles transactions, not connection lifetime.
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     def _initialize(self) -> None:
         with self._connection() as connection:
@@ -424,13 +430,14 @@ class CharacterBaselineDispositionOwner:
             lock_path = self._database.parent / "scope_locks" / f"{scope_key[:24]}.lock"
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             with lock_path.open("a+b") as handle:
-                handle.seek(0)
-                if handle.read(1) == b"":
-                    handle.seek(0)
-                    handle.write(b"0")
-                    handle.flush()
                 self._acquire_os_lock(handle)
                 try:
+                    # Windows permits locking past EOF, but denies reads of a
+                    # byte held by another owner. Initialize only after locking.
+                    handle.seek(0)
+                    if handle.read(1) == b"":
+                        handle.write(b"0")
+                        handle.flush()
                     yield
                 finally:
                     self._release_os_lock(handle)

@@ -20,6 +20,7 @@ from torment_service.ingest_orchestration import (
 )
 from torment_service.post_write_runtime import FabricPostWriteContext, PostWriteStorageOutcome
 from torment_service.provenance_v1 import ProvenanceV1
+from torment_service.motif_options import from_prepared as prepared_motif_options
 from torment_service.public_mutation_identity import (
     canonical_public_request_fingerprint,
     derive_native_operation_key,
@@ -39,9 +40,11 @@ from .native_post_write_runtime import (
 )
 from .native_public_mutation_receipts import (
     NativePublicMutationReceiptStore,
+    PublicMutationIdempotencyConflict,
     PublicMutationRecoveryRequired,
     PublicMutationRecoveryState,
 )
+from .native_public_outcomes import observe_native_write
 from .payload_policy import MEMORY_STRUCTURAL_PAYLOAD_KEYS
 from .production_native_owner import NativeProductionResourceOwner
 
@@ -141,6 +144,7 @@ class NativeFabricIngestStorageAdapter:
             # sequence.  I4B-2's two-stage true split remains a separate,
             # private-qualified capability and is explicitly fenced for shared.
             precommit_parity_required=True,
+            motif_memory_enabled=prepared_motif_options(prepared).memory,
             precommit_true_split_authorized=prepared.scope == "private",
             contradiction_guard=lambda incoming, existing, similarity: bool(
                 _detect_canon_conflict(incoming, existing, similarity)[0]
@@ -245,45 +249,119 @@ class NativePublicIngestExecutor:
         *,
         _test_interrupt_after: str | None = None,
         _test_storage_stop_after: str | None = None,
+        _completion_binding: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        try:
+            return self._execute_observed(request,
+                _test_interrupt_after=_test_interrupt_after,
+                _test_storage_stop_after=_test_storage_stop_after,
+                _completion_binding=_completion_binding)
+        except PublicMutationIdempotencyConflict:
+            observe_native_write("idempotency_conflict", reason="PUBLIC_IDEMPOTENCY_CONFLICT")
+            raise
+        except BaseException as error:
+            observe_native_write("incomplete", error_type=type(error).__name__)
+            raise
+
+    def _execute_observed(
+        self,
+        request: NativePublicIngestRequest,
+        *,
+        _test_interrupt_after: str | None = None,
+        _test_storage_stop_after: str | None = None,
+        _completion_binding: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        preflight=getattr(self,'_continuation_preflight',None)
+        if preflight is not None:preflight(request)
         key = normalize_public_mutation_key(request.public_mutation_key)
         if key is None:
             raise NativePublicIngestExecutionError("native public execution requires a caller mutation key")
-        fingerprint = _fingerprint(request)
         native_key = derive_native_operation_key(
             operation="ingest", workspace_id=request.workspace_id,
             agent_id=request.agent_id, key=key,
         )
+        # Keep one operation-key namespace. An existing receipt owns the
+        # fingerprint version, including historical requests that omitted tri_mod.
+        prior = self._receipts.lookup_reservation(
+            workspace_id=request.workspace_id, agent_id=request.agent_id,
+            native_operation_key=native_key,
+        )
+        fingerprint = _fingerprint(request, version=(
+            "v2" if prior is None else _fingerprint_version(prior.public_request_fingerprint)))
+        observe_native_write("begin", native_operation_key=native_key,
+            workspace_id=request.workspace_id, agent_id=request.agent_id,
+            scope=request.scope, domain_id=request.domain_id)
         reservation = self._receipts.reserve(
             workspace_id=request.workspace_id, agent_id=request.agent_id,
             operation="ingest", native_operation_key=native_key,
             public_request_fingerprint=fingerprint,
+            general_proposal_recovery=True,
+            collective_publication_recovery=(request.scope == "private"
+                and bool(self._fabric._hivemind_enable)),
+            source={"schema": "NORNWEAVE_PUBLIC_WRITE_SOURCE_V1", "write_id": key.value,
+                    "text": request.text},
         )
+        observe_native_write("reserved", receipt_stage="RESERVED")
         if _test_interrupt_after == "RESERVED":
             raise NativePublicIngestInterruption("interrupted after RESERVED")
         recovery = self._receipts.recover(reservation)
         if recovery.state is PublicMutationRecoveryState.COMMITTED_SAME_REQUEST:
             assert recovery.result is not None
+            self._owner._world_process_state.complete_public_operation(native_key)
+            self._owner._srg_process_state.complete_public_operation(native_key)
+            self._complete_character_measurement(request, native_key)
+            observe_native_write("complete", receipt_stage="COMPLETE", execution="replayed",
+                **{k: recovery.result.get(k) for k in ("stored", "reinforced", "eid", "failure_code")})
+            callback=getattr(self,'_continuation_completed',None)
+            if callback is not None:callback(request)
             return dict(recovery.result)
         if recovery.state is PublicMutationRecoveryState.COGNITION_OUTCOME_UNCERTAIN:
+            observe_native_write("uncertain", receipt_stage="COGNITION_STARTED",
+                reason="COGNITION_OUTCOME_UNCERTAIN")
             raise PublicMutationRecoveryRequired("COGNITION_OUTCOME_UNCERTAIN: RECOVERY_REQUIRED")
         if recovery.state is PublicMutationRecoveryState.NEW:
             # This durable fence precedes Fabric's first mutable preparation
             # effect (agent/kernel/phase/SRG/role/affect work).
             self._receipts.mark_cognition_started(reservation)
+            observe_native_write("cognition_started", receipt_stage="COGNITION_STARTED")
             if _test_interrupt_after == "COGNITION_STARTED":
                 raise NativePublicIngestInterruption("interrupted after COGNITION_STARTED")
             prepared = self._prepare(request)
-            prepared = self._receipts.write_prepared(reservation, prepared)
+            # Fabric retains its historical identity calculation and mathematics.
+            # Bind only the frozen carrier's fingerprint to the selected receipt.
+            if prepared.public_request_fingerprint != _fingerprint_v1(request):
+                raise NativePublicIngestExecutionError("prepared public request identity differs")
+            prepared = replace(prepared, public_request_fingerprint=reservation.public_request_fingerprint)
+            factory=getattr(self,'_continuation_carrier_factory',None)
+            continuation=None if factory is None else factory(reservation,prepared,request)
+            prepared = self._receipts.write_prepared(reservation, prepared, continuation=continuation)
+            observe_native_write("prepared", receipt_stage="PREPARED")
             if _test_interrupt_after == "PREPARED":
                 raise NativePublicIngestInterruption("interrupted after PREPARED")
         else:
             assert recovery.prepared is not None
             prepared = recovery.prepared
-        result = self._execute_prepared(prepared, _test_storage_stop_after)
+            observe_native_write("prepared_recovery", receipt_stage="PREPARED")
+        with (self._owner._world_process_state.public_operation(native_key),
+              self._owner._srg_process_state.public_operation(native_key)):
+            result = self._execute_prepared(prepared, _test_storage_stop_after)
         if _test_interrupt_after == "POST_WRITE":
             raise NativePublicIngestInterruption("interrupted after post-write")
-        return self._receipts.complete(reservation, result)
+        # An internal compound operation may bind the exact post-write source
+        # before publishing COMPLETE. Recovery returns these same immutable facts;
+        # ordinary callers retain their original result and receipt bytes.
+        if _completion_binding is not None:
+            result = _completion_binding(result)
+        completed = self._receipts.complete(reservation, result)
+        self._owner._world_process_state.complete_public_operation(native_key)
+        self._owner._srg_process_state.complete_public_operation(native_key)
+        self._complete_character_measurement(request, native_key)
+        observe_native_write("complete", receipt_stage="COMPLETE",
+            execution="completed" if recovery.state is PublicMutationRecoveryState.NEW else "recovered_prepared",
+            **{k: completed.get(k) for k in ("stored", "reinforced", "eid", "failure_code")})
+        callback=getattr(self,'_continuation_completed',None)
+        if callback is not None:callback(request)
+        return completed
 
     def _prepare(self, request: NativePublicIngestRequest) -> PreparedFabricIngest:
         context: dict[str, Any] = {}
@@ -308,7 +386,20 @@ class NativePublicIngestExecutor:
         )
         if not isinstance(prepared, PreparedFabricIngest):
             raise NativePublicIngestExecutionError("Fabric preparation did not return PreparedFabricIngest")
-        return prepared
+        return replace(prepared, debug=dict(prepared.debug,
+            private_motif_workflow_owner_qualified=True))
+
+    def _complete_character_measurement(self, request, native_key) -> None:
+        # Cleanup follows durable COMPLETE, never substitutes for recovery.
+        # A cleanup failure leaves harmless evidence for completed replay.
+        from torment_service.character_drift_runtime import complete_native_character_measurement
+        try:
+            complete_native_character_measurement(
+                self._fabric.character_store, request.workspace_id, request.agent_id,
+                str(self._owner.authority_facts.core_id), _storage_key(native_key),
+            )
+        except Exception:
+            self._fabric._log.exception("Character recovery receipt cleanup failed")
 
     def _execute_prepared(
         self, prepared: PreparedFabricIngest, test_storage_stop_after: str | None,
@@ -349,6 +440,24 @@ class NativePublicIngestExecutor:
             skip_packet_emission=prepared.skip_packet_emission,
         )
         configuration = self._post_write_configuration(prepared)
+        if prepared.scope == "private":
+            from .native_general_proposal import NativeGeneralProposalRecovery
+            configuration = replace(configuration, general_proposal_recovery=
+                NativeGeneralProposalRecovery(self._owner, prepared, route_key))
+            if (self._fabric._hivemind_enable or
+                    configuration.general_proposal_recovery.reservation.payload.get(
+                        'collective_publication_recovery_contract')):
+                from .native_collective_publication import NativeCollectivePublication
+                marker = configuration.general_proposal_recovery.reservation.payload.get('collective_publication_recovery_contract')
+                if marker == 'native-collective-sql/v1':
+                    from .collective_sql import discover
+                    from .native_collective_sql_publication import SqlCollectivePublication
+                    backend = discover(self._owner.authority_facts.data_root, prepared.workspace_id)
+                    if backend is None:raise NativePublicIngestExecutionError('SQL collective backend missing for enrolled operation')
+                    publication = SqlCollectivePublication(self._owner, prepared, route_key, route_result, backend)
+                else:
+                    publication = NativeCollectivePublication(self._owner, prepared, route_key, route_result)
+                configuration = replace(configuration, collective_publication_recovery=publication)
         if (
             route_result is not None
             and route_result.precommit_true_split
@@ -360,8 +469,9 @@ class NativePublicIngestExecutor:
             configuration = replace(
                 configuration,
                 profile=(
-                    NativePostWriteQualificationProfile
-                    .core_staging_with_i4e_private_tail()
+                    NativePostWriteQualificationProfile.with_native_retention(private_true_split=True)
+                    if configuration.retention_binding is not None else
+                    NativePostWriteQualificationProfile.core_staging_with_i4e_private_tail()
                 ),
                 motif_suggestion_maintenance_required=True,
                 # I4F's ordinary broad-private proposal/bridge continuation
@@ -397,7 +507,33 @@ class NativePublicIngestExecutor:
         }
 
 
-def _fingerprint(request: NativePublicIngestRequest) -> str:
+_FINGERPRINT_V2_PREFIX = "public-ingest/v2/"
+
+
+def _fingerprint_version(value: str) -> str:
+    """The durable fingerprint selects retry semantics; caller input cannot."""
+    if isinstance(value, str):
+        digest = value.removeprefix(_FINGERPRINT_V2_PREFIX)
+        if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+            return "v2" if value.startswith(_FINGERPRINT_V2_PREFIX) else "v1"
+    raise NativePublicIngestExecutionError("unsupported public ingest fingerprint version")
+
+
+def _fingerprint(request: NativePublicIngestRequest, *, version: str = "v2") -> str:
+    """New ingest identity includes exact supplied modulation; old hashes stay exact."""
+    legacy = _fingerprint_v1(request)
+    if version == "v1":
+        return legacy
+    if version != "v2":
+        raise NativePublicIngestExecutionError("unsupported public ingest fingerprint version")
+    return _FINGERPRINT_V2_PREFIX + canonical_public_request_fingerprint(
+        operation="ingest", workspace_id=request.workspace_id, agent_id=request.agent_id,
+        semantic_payload={"fingerprint_contract": "public-ingest/v2", "v1_fingerprint": legacy,
+                          "tri_mod": None if request.tri_mod is None else dict(request.tri_mod)},
+    )
+
+
+def _fingerprint_v1(request: NativePublicIngestRequest) -> str:
     return canonical_public_request_fingerprint(
         operation="ingest", workspace_id=request.workspace_id, agent_id=request.agent_id,
         semantic_payload={

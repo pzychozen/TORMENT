@@ -81,6 +81,36 @@ class ClaudeInference:
 #  Qwen (local model)
 # ════════════════════════════════════════════════════════════════════
 
+class CompatibleInference(ClaudeInference):
+    """Forge's selected OpenAI/Ollama endpoint with the existing voice prompt format."""
+    def __init__(self, provider, model=None, character_name="Agent", max_tokens=1024):
+        self.provider=provider
+        key={'openai':'OPENAI_MODEL','ollama':'OLLAMA_MODEL','other':'LLM_MODEL'}[provider]
+        selected=model or os.environ.get(key)
+        if not selected:
+            raise ValueError('Select a model through '+key+' or --model')
+        super().__init__(model=selected,character_name=character_name,max_tokens=max_tokens)
+
+    def load(self):
+        from openai import OpenAI
+        kwargs={}
+        if self.provider=='ollama':
+            kwargs=dict(base_url=os.environ.get('OLLAMA_HOST','http://127.0.0.1:11434').rstrip('/')+'/v1',api_key='ollama')
+        elif self.provider=='other':
+            kwargs=dict(base_url=os.environ['LLM_BASE_URL'],api_key=os.environ.get('LLM_API_KEY','none'))
+        self.client=OpenAI(**kwargs)
+
+    def generate(self,prompt,*,max_new_tokens=0,stop_strings=None,**kwargs):
+        if self.client is None:raise RuntimeError('Client not loaded — call .load() first')
+        request=dict(model=self.model,max_tokens=max_new_tokens or self.max_tokens,
+            messages=[{'role':'system','content':self._system},{'role':'user','content':prompt}])
+        if self.provider=='ollama':request['temperature']=.85  # Existing Forge provider setting.
+        response=self.client.chat.completions.create(**request)
+        text=response.choices[0].message.content
+        if not isinstance(text,str) or not text.strip():raise RuntimeError('Provider returned no text reply')
+        return text.strip()
+
+
 def _load_torch():
     """Lazy-import torch so Claude engine doesn't need it installed."""
     import torch

@@ -141,6 +141,8 @@ def _configuration(intent, embedder, agent_id=None):
     return NativeCharacterSeedPlantRuntimeConfiguration(
         scope.runtime_scope.workspace_id, scope.runtime_scope.agent_id, domain, parent, scope, lane,
         embedder, now_ts=lambda: intent.payload()["creation_facts"]["character_created_ts"],
+        seed_crystal_enabled=intent.payload().get("seed_crystal_enabled", False),
+        motif_memory_enabled=intent.payload().get("motif_memory_enabled", True),
     )
 
 
@@ -289,7 +291,8 @@ class GenesisCharacterAdministration(i3.GenesisAdministration):
         identities.verify_stable_for_onboarding(expected)
         if result is not None:
             characters = CharacterStore(str(self.root))
-            seed = characters.read_seed_strict_for_onboarding(workspace["workspace_id"], value["character"]["definition"]["seed_id"])
+            seed = characters.read_seed_strict_for_onboarding(workspace["workspace_id"], value["character"]["definition"]["seed_id"],
+                allow_motifless=value.get("motif_memory_enabled", True) is False)
             if (seed is None or characters.stable_seed_projection(seed) != characters.stable_seed_projection(_seed(self.intent, agent_id))
                 or tuple(seed.seed_eids) != result.seed_eids or seed.seed_motif_id != result.seed_motif_id):
                 raise GenesisPreparationRefused("Character owner changed during I4 verification")
@@ -354,7 +357,7 @@ class GenesisCharacterAdministration(i3.GenesisAdministration):
         if seed is not None:
             characters = CharacterStore(str(self.root))
             stored = characters.create_or_verify_seed_definition(workspace["workspace_id"], value["character"]["definition"],
-                                                                 created_ts=created["character_created_ts"])
+                created_ts=created["character_created_ts"], allow_motifless=not config.motif_memory_enabled)
             if stored.seed_eids or stored.seed_motif_id:
                 if recovered is None or tuple(stored.seed_eids) != recovered.seed_eids or stored.seed_motif_id != recovered.seed_motif_id:
                     raise GenesisPreparationRefused("external Character linkage has no matching native completion")
@@ -373,8 +376,10 @@ class GenesisCharacterAdministration(i3.GenesisAdministration):
                     raise GenesisPreparationRefused("native seed completion did not recover")
             self.fault("before-character-linkage")
             characters.finalize_or_verify_seed_linkage(workspace["workspace_id"], value["character"]["definition"],
-                created_ts=created["character_created_ts"], seed_eids=recovered.seed_eids, seed_motif_id=recovered.seed_motif_id)
-            final = characters.read_seed_strict_for_onboarding(workspace["workspace_id"], seed.seed_id)
+                created_ts=created["character_created_ts"], seed_eids=recovered.seed_eids, seed_motif_id=recovered.seed_motif_id,
+                allow_motifless=not config.motif_memory_enabled)
+            final = characters.read_seed_strict_for_onboarding(workspace["workspace_id"], seed.seed_id,
+                allow_motifless=not config.motif_memory_enabled)
             if final is None or tuple(final.seed_eids) != recovered.seed_eids or final.seed_motif_id != recovered.seed_motif_id:
                 raise GenesisPreparationRefused("external Character linkage verification failed")
             self.fault("after-character-linkage")
@@ -462,17 +467,21 @@ def _verify_core(connection, intent, config):
         keys, source_ids = set(), set()
         for index, concept in enumerate(_split_seed_text(seed.seed_text)):
             keys.add(runtime._source_key(seed.seed_id, index))
-            keys.add(runtime._motif_key(seed.seed_id, f"DECISION:{index}"))
+            if config.motif_memory_enabled:
+                keys.add(runtime._motif_key(seed.seed_id, f"DECISION:{index}"))
             source = runtime._recover_source(request, digest, index, concept)
             if source is not None:
                 source_ids.add(source.object_id.bytes)
                 allowed_objects[source.object_id.bytes] = (scope.runtime_scope.identity_namespace_id.bytes, "LEGACY_CORE_NODE", semantic)
                 runtime._recover_ready_representation(source)
                 keys.update(runtime._representation_key(source, stage) for stage in ("PENDING", "EXPECTATION", "READY"))
-        keys.add(runtime._motif_key(seed.seed_id, "SEED_BASIN_BOOST"))
+        if config.motif_memory_enabled:
+            keys.add(runtime._motif_key(seed.seed_id, "SEED_BASIN_BOOST"))
         allowed_operations.update((scope.idempotency_namespace_id.bytes, key) for key in keys)
         motif_ids = {row[0] for row in connection.execute("SELECT object_id FROM objects WHERE identity_namespace_id=? AND object_kind='DERIVED_MOTIF'",
             (scope.motif_identity_namespace_id.bytes,))}
+        if not config.motif_memory_enabled and motif_ids:
+            raise GenesisPreparationRefused('motifs-OFF Genesis contains unexpected motif objects')
         for oid in motif_ids:
             allowed_objects[oid] = (scope.motif_identity_namespace_id.bytes, "DERIVED_MOTIF", semantic)
         catalog = runtime._motif_reader.list_runtime_motifs(motif_alias_namespace_id=scope.motif_alias_namespace_id,
@@ -485,9 +494,10 @@ def _verify_core(connection, intent, config):
                 if member.member_object_id.bytes not in source_ids or member.member_semantic_scope_id != scope.runtime_scope.semantic_scope_id:
                     raise GenesisPreparationRefused("I4 motif contains a foreign member")
                 members.add(member.member_object_id.bytes)
-        if runtime.recover_completed_seed(request) is not None and members != source_ids:
+        if runtime.recover_completed_seed(request) is not None and members != (source_ids if config.motif_memory_enabled else set()):
             raise GenesisPreparationRefused("I4 completed seed motif membership closure is incomplete")
-        allowed_relationships[scope.membership_identity_namespace_id.bytes] = semantic
+        if config.motif_memory_enabled:
+            allowed_relationships[scope.membership_identity_namespace_id.bytes] = semantic
     if any((namespace, key) not in allowed_operations for namespace, key in connection.execute(
         "SELECT idempotency_namespace_id,idempotency_key FROM operations")):
         raise GenesisPreparationRefused("native effect is not a child of this I4 seed roster")

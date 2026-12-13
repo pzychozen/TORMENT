@@ -581,7 +581,7 @@ def test_force_promotion_uses_separate_operator_tier_before_archive_access(auth_
     monkeypatch.setattr(promotionmod, "evaluate_promotion", _evaluate)
     monkeypatch.setattr(promotionmod, "promote_chunk", lambda **_kwargs: 4242)
     agent_key = appmod.fabric._agent_key("ws_a2_promote", "ag_a2_promote")
-    appmod.fabric.private_graphs[agent_key] = object()
+    monkeypatch.setitem(appmod.fabric.private_graphs, agent_key, object())
     payload = {
         "workspace_id": "ws_a2_promote",
         "agent_id": "ag_a2_promote",

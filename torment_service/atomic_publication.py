@@ -143,18 +143,26 @@ def replace_if_exact_predecessor(
     _bytes(replacement_bytes)
     target = Path(path)
     with _replacement_lock(target):
-        if target.is_symlink() or not target.is_file():
-            raise PublicationConflict("replacement requires a regular existing target")
-        existing = target.read_bytes()
-        if existing == replacement_bytes:
-            return PublicationResult.ALREADY_EXACT
-        if existing != expected_bytes:
-            raise PublicationConflict("publication predecessor does not match")
-        with _prepared_file(target, replacement_bytes) as temporary:
-            # Detect a change during temporary-file preparation as well. The
-            # file-local lock excludes other calls to this replacement helper.
-            if target.is_symlink() or target.read_bytes() != expected_bytes:
-                raise PublicationConflict("publication predecessor changed")
-            os.replace(temporary, target)
-            _sync_publication(target)
+        return _replace_if_exact_predecessor_locked(target, expected_bytes, replacement_bytes)
+
+
+def _replace_if_exact_predecessor_locked(path, expected_bytes, replacement_bytes):
+    """Internal variant; caller holds the same target's publication lock."""
+    _bytes(expected_bytes)
+    _bytes(replacement_bytes)
+    target = Path(path)
+    if target.is_symlink() or not target.is_file():
+        raise PublicationConflict("replacement requires a regular existing target")
+    existing = target.read_bytes()
+    if existing == replacement_bytes:
+        return PublicationResult.ALREADY_EXACT
+    if existing != expected_bytes:
+        raise PublicationConflict("publication predecessor does not match")
+    with _prepared_file(target, replacement_bytes) as temporary:
+        # Detect a change during temporary-file preparation as well. The
+        # file-local lock excludes other calls to this replacement helper.
+        if target.is_symlink() or target.read_bytes() != expected_bytes:
+            raise PublicationConflict("publication predecessor changed")
+        os.replace(temporary, target)
+        _sync_publication(target)
     return PublicationResult.REPLACED

@@ -33,6 +33,7 @@ class MotifRuntimePort(MotifMaintenancePort, Protocol):
         agent_id: str,
         summary: str,
         attach_threshold: float,
+        source_graph: Any = None,
     ) -> MotifMutationOutcome: ...
 
     def project_coherence_field_rows(self) -> List[Dict[str, Any]]: ...
@@ -51,6 +52,7 @@ class LegacyMotifRuntimeAdapter:
         agent_id: str,
         summary: str,
         attach_threshold: float,
+        source_graph: Any = None,
     ) -> MotifMutationOutcome:
         affected_runtime_ids, created_runtime_id = self._registry.attach_or_create(
             embedding,
@@ -58,6 +60,7 @@ class LegacyMotifRuntimeAdapter:
             agent_id=agent_id,
             summary=summary,
             attach_threshold=attach_threshold,
+            **({"source_graph": source_graph} if source_graph is not None else {}),
         )
         return MotifMutationOutcome(
             tuple(affected_runtime_ids),

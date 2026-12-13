@@ -188,6 +188,23 @@ class NativeDerivedMemoryCreationService:
         self._objects = NativeObjectService(connection)
         self._representations = NativeRepresentationService(connection)
 
+    def committed_source(self, *, idempotency_namespace_id: UUID, idempotency_key: str) -> NativeDerivedMemorySourceResult | None:
+        """Read the original R1 witness for one exact child operation; no write.
+
+        The caller still rebuilds a typed request and create() retains its full
+        intent check. This is not a search by summary, timestamp or raw EID.
+        """
+        row = self._connection.execute(
+            "SELECT operation_id FROM operations WHERE idempotency_namespace_id=? AND idempotency_key=?",
+            (native_id_to_bytes(idempotency_namespace_id), _creation_subkey(idempotency_key, "SOURCE")),
+        ).fetchone()
+        if row is None:
+            return None
+        source = self._source_result_for_operation(row[0])
+        if source is None:
+            raise SubstrateInvariantViolation("committed derived source has no original witness")
+        return source
+
     def has_committed_source(self, request: NativeDerivedMemoryCreationRequest) -> bool:
         """Return whether this exact creation key already has a source operation.
 
@@ -266,7 +283,7 @@ class NativeDerivedMemoryCreationService:
             (native_id_to_bytes(request.idempotency_namespace_id), source_key),
         ).fetchone()
         if prior is not None:
-            if _intent_mapping(prior[1]).get("retry_contract") != _creation_retry_contract(request):
+            if canonical_intent_text(_intent_mapping(prior[1]).get("retry_contract")) != canonical_intent_text(_creation_retry_contract(request)):
                 raise SubstrateIdempotencyConflict("derived creation idempotency intent differs")
             result = self._source_result_for_operation(prior[0])
             if result is None:
@@ -588,7 +605,7 @@ class NativeTypedMemorySuccessorService:
             (native_id_to_bytes(request.idempotency_namespace_id), source_key),
         ).fetchone()
         if prior is not None:
-            if _intent_mapping(prior[1]).get("retry_contract") != _successor_retry_contract(request):
+            if canonical_intent_text(_intent_mapping(prior[1]).get("retry_contract")) != canonical_intent_text(_successor_retry_contract(request)):
                 raise SubstrateIdempotencyConflict("anchor lifecycle idempotency intent differs")
             result = self._source_result_for_operation(prior[0])
             if result is None:

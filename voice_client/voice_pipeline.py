@@ -22,7 +22,11 @@ import tempfile
 from typing import Optional
 
 import numpy as np
-import sounddevice as sd
+
+def _sounddevice():
+    # Text operation and --help do not require a microphone/audio installation.
+    import sounddevice
+    return sounddevice
 
 log = logging.getLogger(__name__)
 
@@ -209,8 +213,8 @@ class VoiceboxTTS:
             # Read the full streamed WAV into memory
             audio_bytes = io.BytesIO(r.content)
             data, sr = sf.read(audio_bytes)
-            sd.play(data, sr)
-            sd.wait()
+            _sounddevice().play(data, sr)
+            _sounddevice().wait()
 
         except Exception as exc:
             # Log the response body if available
@@ -238,8 +242,8 @@ class VoiceboxTTS:
             if audio_path and os.path.exists(audio_path):
                 import soundfile as sf
                 data, sr = sf.read(audio_path)
-                sd.play(data, sr)
-                sd.wait()
+                _sounddevice().play(data, sr)
+                _sounddevice().wait()
             else:
                 log.warning("Voicebox returned no audio_path or file missing")
 
@@ -284,8 +288,8 @@ class EdgeTTS:
         try:
             import soundfile as sf
             data, sr = sf.read(path)
-            sd.play(data, sr)
-            sd.wait()
+            _sounddevice().play(data, sr)
+            _sounddevice().wait()
         except Exception as exc:
             log.debug("soundfile/sounddevice playback failed: %s — trying pydub", exc)
             try:
@@ -337,7 +341,7 @@ class AudioRecorder:
             elif speech_detected and silence_start is None:
                 silence_start = time.time()
 
-        with sd.InputStream(
+        with _sounddevice().InputStream(
             samplerate=self.sample_rate,
             channels=CHANNELS,
             dtype="float32",
@@ -560,8 +564,8 @@ if __name__ == "__main__":
     )
 
     # Inference engine
-    parser.add_argument("--engine", choices=["claude", "qwen"], default="claude",
-                        help="LLM engine: claude (API) or qwen (local). Default: claude")
+    parser.add_argument("--engine", choices=["claude", "qwen", "openai", "ollama", "other"], default="claude",
+                        help="Selected Forge provider or local qwen. Default: claude")
     parser.add_argument("--model", default=None,
                         help="Model name/path (Claude model ID or Qwen model dir)")
     parser.add_argument("--device", default=None, help="Device for Qwen (cuda/cpu/auto)")
@@ -621,9 +625,12 @@ if __name__ == "__main__":
             model=args.model,
             character_name=char_name,
         )
-    else:
+    elif args.engine == 'qwen':
         from inference import QwenInference
         engine = QwenInference(model_path=args.model, device=args.device)
+    else:
+        from inference import CompatibleInference
+        engine=CompatibleInference(args.engine,model=args.model,character_name=args.character_name or args.agent or 'Agent')
     bridge = MemoryBridge(
         base_url=args.torment_url,
         workspace_id=args.workspace,

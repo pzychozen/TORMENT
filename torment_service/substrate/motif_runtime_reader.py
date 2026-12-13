@@ -353,9 +353,9 @@ class NativeMotifRuntimeReader:
             if item is not None:
                 motif_ordinal_counts[item[1]] = motif_ordinal_counts.get(item[1], 0) + 1
 
-        ordered: list[NativeOrderedMotifMember] = []
+        ordered: list[tuple[tuple[int, int], NativeOrderedMotifMember]] = []
         seen_members: set[bytes] = set()
-        seen_publication_ordinals: set[int] = set()
+        seen_publication_positions: set[tuple[int, int]] = set()
         for relationship_id, revision_id, ordinal, member_object_id, member_scope_id, member_kind in memberships:
             key = (relationship_id, revision_id, ordinal)
             item = evidence.get(key)
@@ -373,23 +373,29 @@ class NativeMotifRuntimeReader:
                     "current motif memberships duplicate one member identity"
                 )
             publication_ordinal = motif_ordinal if motif_ordinal_counts[motif_ordinal] == 1 else output_ordinal
-            if publication_ordinal in seen_publication_ordinals:
+            # A later motif revision follows every output of the earlier one.
+            # Output ordinals only order members within the same publication;
+            # they must never be compared directly with motif revision ordinals.
+            publication_position = (motif_ordinal, output_ordinal)
+            if publication_position in seen_publication_positions:
                 raise SubstrateInvariantViolation(
                     "current motif memberships share one publication ordinal"
                 )
             seen_members.add(member_object_id)
-            seen_publication_ordinals.add(publication_ordinal)
+            seen_publication_positions.add(publication_position)
             ordered.append(
-                NativeOrderedMotifMember(
-                    UUID(bytes=relationship_id),
-                    UUID(bytes=revision_id),
-                    ordinal,
-                    UUID(bytes=member_object_id),
-                    UUID(bytes=member_scope_id),
-                    publication_ordinal,
-                )
+                (publication_position, NativeOrderedMotifMember(
+                     UUID(bytes=relationship_id),
+                     UUID(bytes=revision_id),
+                     ordinal,
+                     UUID(bytes=member_object_id),
+                     UUID(bytes=member_scope_id),
+                     publication_ordinal,
+                 ))
             )
-        return tuple(sorted(ordered, key=lambda member: member.motif_publication_ordinal))
+        # Preserve the legacy scalar diagnostic field, but use both durable
+        # witnesses for the actual append sequence consumed by split geometry.
+        return tuple(member for _, member in sorted(ordered, key=lambda item: item[0]))
 
     def is_certified_zero_member_migration_baseline(self, motif_object_id: UUID) -> bool:
         """Return whether one motif has B4C's exact durable baseline topology.
@@ -563,7 +569,50 @@ class NativeMotifRuntimeReader:
         memberships: list[tuple[Any, ...]],
         all_memberships: list[tuple[Any, ...]],
     ) -> tuple[NativeOrderedMotifMember, ...]:
-        """Project a retained merge survivor in frozen legacy EID-set order."""
+        """Sort the last merge's union; retain subsequent attachment order."""
+        # M2's writer binds EID ordering to its explicit source namespace.
+        # Unrelated aliases on the same object cannot replace that identity.
+        # Historical claims must agree; do not select a first/latest namespace.
+        claims = self._connection.execute(
+            """
+            SELECT operation.operation_kind, operation.canonical_intent_json, effect.object_revision_ordinal
+              FROM object_revision_effects effect
+              JOIN semantic_transitions transition ON transition.transition_id=effect.transition_id
+              JOIN operations operation ON operation.operation_id=transition.operation_id
+             WHERE effect.object_id=? AND transition.transition_kind='NATIVE_MOTIF_MERGE'
+            """,
+            (native_id_to_bytes(motif_object_id),),
+        ).fetchall()
+        namespaces = set()
+        for kind, text, _revision_ordinal in claims:
+            try:
+                intent = json.loads(text)
+                if kind != "NATIVE_MOTIF_MERGE" or intent.get("kind") != kind:
+                    raise ValueError("invalid merge identity")
+                namespaces.add(UUID(intent["legacy_source_namespace_id"]))
+            except (TypeError, ValueError, KeyError, AttributeError) as error:
+                raise SubstrateInvariantViolation("native motif merge has invalid source namespace evidence") from error
+        if len(namespaces) != 1:
+            raise SubstrateInvariantViolation("native motif merge source namespace claims are absent or ambiguous")
+        source_namespace = native_id_to_bytes(next(iter(namespaces)))
+        last_merge_ordinal = max(row[2] for row in claims)
+        publication = self._connection.execute(
+            """SELECT member_effect.relationship_id, motif_effect.object_revision_ordinal,
+                      output.output_ordinal
+                 FROM relationship_revision_effects member_effect
+                 JOIN object_revision_effects motif_effect
+                   ON motif_effect.transition_id=member_effect.transition_id AND motif_effect.object_id=?
+                 JOIN semantic_transitions transition ON transition.transition_id=member_effect.transition_id
+                 JOIN operation_outputs output ON output.operation_id=transition.operation_id
+                  AND output.output_kind='RELATIONSHIP'
+                  AND output.relationship_id=member_effect.relationship_id
+                  AND output.relationship_revision_id=member_effect.relationship_revision_id
+                ORDER BY motif_effect.object_revision_ordinal, output.output_ordinal""",
+            (native_id_to_bytes(motif_object_id),),
+        ).fetchall()
+        first_publication = {}
+        for relationship_id, motif_ordinal, output_ordinal in publication:
+            first_publication.setdefault(relationship_id, (motif_ordinal, output_ordinal))
         baseline = self._migration_projection_baseline(motif_object_id)
         if baseline is not None:
             baseline_by_relationship = {key[0]: key for key in baseline}
@@ -578,7 +627,7 @@ class NativeMotifRuntimeReader:
                 seen_baseline.add(key)
             if seen_baseline != set(baseline):
                 raise SubstrateInvariantViolation("migration motif projection baseline is not current and complete")
-        values: list[tuple[tuple[int, str, bytes], NativeOrderedMotifMember]] = []
+        values = []
         seen_members: set[bytes] = set()
         for relationship_id, revision_id, ordinal, member_object_id, member_scope_id, member_kind in memberships:
             if member_kind != _MEMORY_OBJECT_KIND:
@@ -587,16 +636,21 @@ class NativeMotifRuntimeReader:
                 raise SubstrateInvariantViolation("current motif memberships duplicate one member identity")
             seen_members.add(member_object_id)
             aliases = self._connection.execute(
-                "SELECT alias_value FROM legacy_object_aliases WHERE object_id=? AND alias_kind='EID' ORDER BY alias_value",
-                (member_object_id,),
+                "SELECT alias_value FROM legacy_object_aliases WHERE legacy_source_namespace_id=? AND object_id=? AND alias_kind='EID' ORDER BY alias_value",
+                (source_namespace, member_object_id),
             ).fetchall()
             if not aliases:
                 raise SubstrateInvariantViolation("native motif member has no legacy EID alias")
             alias = aliases[0][0]
             try:
-                sort_key = (int(alias), alias, member_object_id)
+                sort_key = (0, int(alias), alias, member_object_id)
             except (TypeError, ValueError) as error:
                 raise SubstrateInvariantViolation("native motif member EID alias is not numeric") from error
+            first = first_publication.get(relationship_id)
+            if first is None and not (baseline and relationship_id in baseline_by_relationship):
+                raise SubstrateInvariantViolation('merged motif member lacks publication-order evidence')
+            if first is not None and first[0] > last_merge_ordinal:
+                sort_key = (1, first[0], first[1], member_object_id)
             values.append((sort_key, NativeOrderedMotifMember(
                 UUID(bytes=relationship_id), UUID(bytes=revision_id), ordinal,
                 UUID(bytes=member_object_id), UUID(bytes=member_scope_id), 0,

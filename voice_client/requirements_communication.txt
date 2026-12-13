@@ -1,0 +1,7 @@
+# Optional communication transport; install in the chosen application's environment.
+sounddevice>=0.5,<0.6
+requests>=2.32,<3
+# Only for external Edge / encoded Voicebox audio; Windows Speech needs neither.
+edge-tts>=7.2,<8
+av>=16,<17
+# Optional local Whisper: install openai-whisper separately with suitable PyTorch.

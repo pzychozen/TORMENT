@@ -105,8 +105,11 @@ class NativeCharacterGravityCorrectionRuntimeConfiguration:
     embedder: Any = field(repr=False, compare=False)
     now_ts: Callable[[], int] = field(default=lambda: int(time.time()), repr=False, compare=False)
     choose_concept: Callable[[list[str]], str] = field(default=random.choice, repr=False, compare=False)
+    motif_memory_enabled: bool = True
 
     def __post_init__(self) -> None:
+        if type(self.motif_memory_enabled) is not bool:
+            raise ValueError("motif_memory_enabled must be Boolean")
         for name in ("workspace_id", "agent_id", "domain_id", "parent_native_operation_key"):
             if not isinstance(getattr(self, name), str) or not getattr(self, name):
                 raise ValueError(f"{name} must be non-empty")
@@ -217,14 +220,14 @@ class NativeCharacterGravityCorrectionRuntime:
         if ready is not None:
             recovered_status = (
                 self._recover_motif_status(source)
-                if request.seed.seed_motif_id
+                if request.seed.seed_motif_id and self._config.motif_memory_enabled
                 else "MOTIF_SKIPPED"
             )
             return self._native_result(source, ready, recovered_status)
 
         vector = fresh_vector
         motif_status, motif_result = "MOTIF_SKIPPED", None
-        if request.seed.seed_motif_id:
+        if request.seed.seed_motif_id and self._config.motif_memory_enabled:
             existing_motif = self._recover_motif_result(source)
             if existing_motif is not None:
                 motif_status, motif_result = self._recovered_motif_status(existing_motif), existing_motif

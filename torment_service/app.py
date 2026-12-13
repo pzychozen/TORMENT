@@ -51,10 +51,12 @@ PUBLIC_SAFE_REST_ROUTES = frozenset(
     }
 )
 
-# Archive stores remain externally owned and have no qualified native read
-# adapter in this phase.  Keep the inventory explicit (and intentionally
-# empty) so a newly added archive endpoint is refused until classified.
-NATIVE_EXPLICIT_ARCHIVE_REST_ROUTES = frozenset()
+# Archive is the existing independent document store, never the native core.
+# Native access verifies its admitted owner before opening the external store.
+NATIVE_EXPLICIT_ARCHIVE_REST_ROUTES = frozenset({
+    ("POST", "/archive/ingest_document"), ("POST", "/archive/query"),
+    ("POST", "/promote"),
+})
 
 
 def _rest_auth_path(path: str) -> str:
@@ -68,6 +70,7 @@ def is_public_safe_rest_route(method: str, path: str) -> bool:
 
 
 def _native_rest_route_is_classified(method: str, path: str) -> bool:
+    if method.upper()=='POST' and _rest_auth_path(path)=='/agent/reflection':return True
     """Allow only R3-supported or frozen-external REST surfaces in NATIVE.
 
     A false result is intentionally a refusal, not a legacy fallback.  The
@@ -81,10 +84,30 @@ def _native_rest_route_is_classified(method: str, path: str) -> bool:
         ("GET", "/embedder/check"),
         ("GET", "/retrieve/profiles"), ("POST", "/agent/ingest"),
         ("POST", "/agent/query"), ("POST", "/retrieve"),
+        ("POST", "/agent/chat/exchange"), ("GET", "/agent/continuation"),
+        ("POST", "/agent/chat/query"), ("POST", "/agent/chat/archive"),
         ("POST", "/spine/submit_task"), ("GET", "/spine/operations"),
         ("POST", "/tool/ingest"),
+        ("POST", "/workspace/motif_merges/decide"),
     }
     if (method, normalized) in exact:
+        return True
+    parts = normalized.strip('/').split('/')
+    if (method == 'GET' and len(parts) == 5 and parts[0] == 'workspace'
+            and parts[2] == 'domain' and parts[4] in {'motif_entropy', 'motif_merges'}):
+        return True
+    if len(parts) >= 4 and parts[0] == 'workspace' and parts[2] == 'collective':
+        if method == 'GET' and ((len(parts) == 4 and parts[3] in {'status','packets','events'})
+                or (len(parts) == 5 and parts[3] == 'events')):
+            return True
+        if method == 'POST' and len(parts) == 4 and parts[3] == 'reingest':
+            return True
+    if parts and parts[0] == 'archive':
+        if method == 'GET' and len(parts) == 4 and parts[3] == 'documents':
+            return True
+        if method in {'GET','DELETE'} and len(parts) == 5 and parts[3] == 'document':
+            return True
+    if method == 'GET' and len(parts) == 4 and parts[:2] == ['promote','suggestions']:
         return True
     return (method, normalized) in NATIVE_EXPLICIT_ARCHIVE_REST_ROUTES
 
@@ -154,8 +177,10 @@ async def _fabric_lifespan(_: FastAPI):
     # Runtime construction is startup-owned, never import-owned.  The factory
     # only reads the B5 deployment resolver and refuses pending/corrupt
     # authority instead of silently constructing a legacy service.
-    fabric.runtime()
+    runtime=fabric.runtime()
+    from .reflection_host import install as install_reflection
     try:
+        install_reflection(runtime)
         yield
     finally:
         await _close_fabric_on_shutdown()
@@ -178,6 +203,9 @@ async def enforce_rest_auth_boundary(request: Request, call_next):
             )
     try:
         runtime = fabric.runtime()
+        bound_home=request.headers.get('X-Torment-Home')
+        if bound_home is not None and (not runtime.native_mode or bound_home != str(runtime.native_owner.authority_facts.core_id)):
+            return JSONResponse(status_code=409,content={'detail':'client working state belongs to another native home'})
         if runtime.native_mode and not _native_rest_route_is_classified(request.method, request.url.path):
             return JSONResponse(
                 status_code=409,
@@ -192,6 +220,34 @@ async def enforce_rest_auth_boundary(request: Request, call_next):
     return await call_next(request)
 
 app.add_middleware(QueryTimingMiddleware)
+
+
+from .reflection_host import ReflectionRequest
+
+@app.post('/agent/reflection')
+def individual_reflection(req:ReflectionRequest,request:Request):
+    from .reflection_host import handle
+    return handle(req,request,service=__import__(__name__,fromlist=['app']))
+
+
+@app.get('/agent/continuation')
+def agent_continuation(request: Request, workspace_id: str, agent_id: str):
+    from .auth import get_request_context
+    get_request_context(request,workspace_id=workspace_id,agent_id=agent_id)
+    runtime=fabric.runtime()
+    if not runtime.native_mode:
+        raise HTTPException(409,'Native continuation identity requires a native home')
+    runtime.create_agent(workspace_id,agent_id)
+    manager=vars(runtime).get('_numerical_continuity')
+    if manager is None:
+        raise HTTPException(409,'Start the native host with TORMENT_NUMERICAL_CONTINUATION=1')
+    with manager.access(workspace_id,agent_id):
+        _,chain,pending=manager.inspect(agent_id)
+        latest=None if not chain else chain[-1][0]
+        return dict(home_instance_id=str(runtime.native_owner.authority_facts.core_id),
+            workspace_id=workspace_id,agent_id=agent_id,
+            host_step=0 if latest is None else latest['host_step'],
+            numerical_index=0 if latest is None else latest['index'],pending=bool(pending))
 
 
 class _AppRuntimeProxy:
@@ -225,7 +281,24 @@ def configure_app_public_runtime_from_host_environment() -> None:
 
 async def _close_fabric_on_shutdown() -> None:
     """Seal opt-in trajectory V2 tails before the service releases graphs."""
-    fabric.close()
+    errors = []
+    manager=vars(fabric.runtime()).pop('_individual_reflection',None)
+    if manager is not None:
+        try:manager.close()
+        except Exception as error:errors.append(('reflection',error))
+    for name, store in tuple(_archive_stores.items()):
+        try:
+            store.close()
+        except Exception as error:
+            errors.append((name, error))
+    _archive_stores.clear()
+    try:
+        fabric.close()
+    except Exception as error:
+        errors.append(("fabric", error))
+    if errors:
+        from .resource_cleanup import ResourceCloseError
+        raise ResourceCloseError(errors, released=False) from errors[0][1]
 
 thinking_controller = ThinkingController()
 
@@ -394,6 +467,7 @@ class AgentCreateReq(BaseModel):
     workspace_id: str = Field(default="default")
     agent_id: str
     seed: Optional[Dict[str, Any]] = None
+    initial_overlay: Optional[Dict[str, float]] = None
 
 class IngestReq(BaseModel):
     workspace_id: str = Field(default="default")
@@ -493,6 +567,7 @@ class FeedbackReq(BaseModel):
 
 class MotifMergeDecideReq(BaseModel):
     workspace_id: str = Field(default="default")
+    agent_id: Optional[str] = None
     domain_id: str
     suggestion_id: str
     decision: str  # approve | reject | reset
@@ -931,7 +1006,8 @@ def agent_create(req: AgentCreateReq, request: Request) -> Dict[str, Any]:
         workspace_id=req.workspace_id,
         agent_id=req.agent_id,
     )
-    ident = fabric.create_agent(req.workspace_id, req.agent_id, seed=req.seed)
+    options = {} if req.initial_overlay is None else {"initial_overlay": req.initial_overlay}
+    ident = fabric.create_agent(req.workspace_id, req.agent_id, seed=req.seed, **options)
     return {"workspace_id": ident.workspace_id, "agent_id": ident.agent_id, "seed": ident.seed, "overlay": ident.overlay}
 
 @app.get("/agent/{agent_id}/identity")
@@ -1225,6 +1301,16 @@ def collective_proposals_status(workspace_id: str) -> Dict[str, Any]:
         return {"workspace_id": workspace_id, "error": "Internal error retrieving proposal status"}
 
 
+from .conversation import ExchangeRequest, submit_exchange
+
+
+@app.post("/agent/chat/exchange")
+def chat_exchange(req: ExchangeRequest, request: Request) -> Dict[str, Any]:
+    """Exact, owner-attributed Solo/Hive exchange through ordinary native ingestion."""
+    import sys
+    return submit_exchange(req, request, service=sys.modules[__name__])
+
+
 @app.post("/agent/ingest")
 def ingest(req: IngestReq, request: Request) -> Dict[str, Any]:
     """Legacy ingest endpoint — now shimmed through Spine governance."""
@@ -1280,47 +1366,19 @@ def query(req: QueryReq) -> Dict[str, Any]:
     if os.environ.get("TORMENT_THINKING_ADVISORY", "1").strip() == "1":
         try:
             from .thinking_controller import ThinkingController
-            from .geometric_harvester import harvest_geometric_context
-
-            # Harvest real geometric context from kernel + character state
-            _geo = None
-            try:
-                _tri_mod = None
-                runtime_ctx = fabric.get_kernel_runtime_context(
-                    req.workspace_id, req.agent_id,
-                )
-                if runtime_ctx is not None:
-                    mon = runtime_ctx.mon
-                    _tri_mod = {
-                        "coh_phase": getattr(mon, "coh_ema", 0.5),
-                        "tearing_risk": getattr(mon, "tear_score_ema", 0.35),
-                        "survival_steps": getattr(mon, "surv_ema", 0.0),
-                    }
-                _char_state = None
-                if hasattr(fabric, "character_store"):
-                    cstate = fabric.character_store.load_state(
-                        req.workspace_id, req.agent_id
-                    )
-                    if cstate:
-                        _char_state = {
-                            "seed_id": getattr(cstate, "seed_id", ""),
-                            "drift_score": getattr(cstate, "drift_score", 0.0),
-                            "drift_direction": getattr(cstate, "drift_direction", "stable"),
-                            "seed_basin_phi": getattr(cstate, "seed_basin_phi", 0.0),
-                            "seed_basin_role": getattr(cstate, "seed_basin_role", "plateau"),
-                        }
-                _geo = harvest_geometric_context(
-                    character_state=_char_state,
-                    tri_mod=_tri_mod,
-                )
-            except Exception:
-                _geo = None
-
+            # Use the existing owner-qualified Spine reader. A native public
+            # runtime intentionally has no legacy character_store fallthrough;
+            # probing it discarded even the already available kernel geometry.
+            # This also preserves the established SRG relational-signal bridge.
+            _geo = _spine_module._harvest_geometric_context(
+                fabric, req.workspace_id, req.agent_id,
+            )
             _ctl = ThinkingController()
             _result = _ctl.think(
                 workspace_id=req.workspace_id,
                 agent_id=req.agent_id,
                 raw_input=req.query,
+                capabilities=_spine_module._resolve_capabilities(),
                 geometric_context=_geo,
             )
             _plan = _result.memory_plan
@@ -1342,6 +1400,27 @@ def query(req: QueryReq) -> Dict[str, Any]:
         continuity_debug=req.continuity_debug,
         memory_plan=_mp,
     )
+
+
+class ConversationQueryReq(QueryReq):
+    expanded_memory_recall: bool = Field(default=False, strict=True)
+
+
+@app.post('/agent/chat/query')
+def conversation_query(req: ConversationQueryReq, request: Request):
+    import sys
+    from .conversation_delivery import query
+    return query(req, request, service=sys.modules[__name__])
+
+
+from .conversation_delivery import ArchiveRequest as ConversationArchiveReq
+
+
+@app.post('/agent/chat/archive')
+def conversation_archive(req: ConversationArchiveReq, request: Request):
+    import sys
+    from .conversation_delivery import archive
+    return archive(req, request, service=sys.modules[__name__])
 
 
 @app.post("/agent/trace")
@@ -1535,17 +1614,19 @@ def domain_suggestions(workspace_id: str) -> Dict[str, Any]:
     return {"workspace_id": workspace_id, "suggestions": obj.get("suggestions", [])}
 
 @app.get("/workspace/{workspace_id}/domain/{domain_id}/motif_entropy")
-def motif_entropy(workspace_id: str, domain_id: str) -> Dict[str, Any]:
+def motif_entropy(workspace_id: str, domain_id: str, agent_id: Optional[str] = None) -> Dict[str, Any]:
     try:
-        return fabric.motif_entropy(workspace_id, domain_id)
+        return fabric.motif_entropy(workspace_id, domain_id, **({"agent_id": agent_id} if agent_id is not None else {}))
     except ValueError as e:
         _log.debug("motif_entropy not found: %s", e)
         raise HTTPException(status_code=404, detail="Motif entropy not found for this domain")
 
 @app.get("/workspace/{workspace_id}/domain/{domain_id}/motif_merges")
-def list_motif_merges(workspace_id: str, domain_id: str, status: str = "suggested", limit: int = 200) -> Dict[str, Any]:
+def list_motif_merges(workspace_id: str, domain_id: str, status: str = "suggested", limit: int = 200,
+                      agent_id: Optional[str] = None) -> Dict[str, Any]:
     try:
-        return fabric.list_motif_merges(workspace_id, domain_id, status=status, limit=limit)
+        return fabric.list_motif_merges(workspace_id, domain_id, status=status, limit=limit,
+            **({"agent_id": agent_id} if agent_id is not None else {}))
     except ValueError as e:
         _log.debug("list_motif_merges not found: %s", e)
         raise HTTPException(status_code=404, detail="Motif merges not found for this domain")
@@ -1554,7 +1635,8 @@ def list_motif_merges(workspace_id: str, domain_id: str, status: str = "suggeste
 def decide_motif_merge(req: MotifMergeDecideReq, request: Request) -> Dict[str, Any]:
     require_request_trust(request, "motif_merges_decide", workspace_id=req.workspace_id)
     try:
-        return fabric.decide_motif_merge(req.workspace_id, req.domain_id, req.suggestion_id, req.decision, note=req.note)
+        return fabric.decide_motif_merge(req.workspace_id, req.domain_id, req.suggestion_id, req.decision, note=req.note,
+            **({"agent_id": req.agent_id} if req.agent_id is not None else {}))
     except ValueError as e:
         _log.debug("decide_motif_merge validation error: %s", e)
         raise HTTPException(status_code=400, detail="Invalid motif merge request")
@@ -1591,28 +1673,12 @@ from .archive_memory import ArchiveStore
 _archive_stores: Dict[str, ArchiveStore] = {}
 
 def _get_archive_store(workspace_id: str, agent_id: str) -> ArchiveStore:
-    safe_ws = _validate_path_component(workspace_id, "workspace_id")
-    safe_ag = _validate_path_component(agent_id, "agent_id")
-    key = f"{safe_ws}/{safe_ag}"
-    if key not in _archive_stores:
-        from .pathing import safe_join
-
-        data_root = os.path.realpath(DATA_DIR)
-        try:
-            archive_dir = safe_join(
-                data_root,
-                "workspaces", safe_ws, "agents", safe_ag, "memory_archive",
-            )
-        except ValueError as exc:
-            raise HTTPException(400, "Archive path escapes data directory") from exc
-        sq_idx = fabric._get_sqlite_index(workspace_id, agent_id)
-        _archive_stores[key] = ArchiveStore(
-            archive_dir=archive_dir,
-            embedder=fabric.kernel.embedder,
-            sqlite_index=sq_idx,
-            trusted_root=data_root,
-        )
-    return _archive_stores[key]
+    from .archive_access import get_archive_store, ArchivePathError
+    runtime = fabric.runtime() if hasattr(fabric, 'runtime') else fabric
+    try:
+        return get_archive_store(runtime, workspace_id, agent_id, cache=_archive_stores, data_root=DATA_DIR)
+    except ArchivePathError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 class IngestDocumentReq(BaseModel):
@@ -1754,15 +1820,9 @@ def retrieve_assembled(req: AssembleContextReq) -> Dict[str, Any]:
 
     Archive blocks NEVER outrank identity blocks.
     """
-    # Native archive recall would construct the legacy archive store and can
-    # persist promotion counters on this read route.  Refuse before either
-    # effect while allowing the selected non-archive native profile below.
+    # Archive recall retains its original independent document store and
+    # retrieval counters. _get_archive_store binds it to the admitted owner.
     runtime = fabric.runtime()
-    if runtime.native_mode and _thinking_controller_module._ARCHIVE_RECALL_ENABLE:
-        raise HTTPException(
-            status_code=409,
-            detail="native archive recall is not yet qualified",
-        )
     # A scoped reference foreground would call the legacy reference-load
     # owner below.  The native route qualifies only core query plus pure
     # assembly, so reject that optional composition before any query or
@@ -2274,11 +2334,6 @@ def promote_chunk_endpoint(req: PromoteReq, request: Request) -> Dict[str, Any]:
             workspace_id=req.workspace_id,
             agent_id=req.agent_id,
         )
-    from .promotion import (
-        evaluate_promotion, promote_chunk,
-        load_retrieval_counts,
-    )
-
     # Get archive store
     archive_dir = _safe_join_data_dir(
         "workspaces", req.workspace_id,
@@ -2288,6 +2343,37 @@ def promote_chunk_endpoint(req: PromoteReq, request: Request) -> Dict[str, Any]:
     if store is None:
         raise HTTPException(404, "Archive store not found")
 
+    runtime = fabric.runtime() if hasattr(fabric, "runtime") else fabric
+    if getattr(runtime, "native_mode", False):
+        from .substrate.errors import SubstrateIdempotencyConflict
+        key = _idempotency_key_from_request(request)
+        if key is None:
+            raise HTTPException(400, "Native promotion requires Idempotency-Key")
+        try:
+            return _run_native_archive_promotion(runtime, request=req.model_dump(), store=store, idempotency_key=key)
+        except SubstrateIdempotencyConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(404, "Archive chunk not found") from exc
+
+    return _evaluate_and_promote_archive(req, store)
+
+
+def _run_native_archive_promotion(runtime, *, request, store, idempotency_key, boundary=None):
+    from .substrate.native_archive_promotion import _Promotion
+    adapter = _Promotion(runtime, request, store, idempotency_key, boundary)
+    with adapter.locked():
+        prior = adapter.replay()
+        if prior is not None:
+            return prior
+        return _evaluate_and_promote_archive(PromoteReq(**request), store, native=adapter)
+
+
+def _evaluate_and_promote_archive(req: PromoteReq, store, *, native=None):
+    """One original evaluator/writer call; only the storage owner differs."""
+    from .promotion import evaluate_promotion, promote_chunk, load_retrieval_counts
+    archive_dir = native.store.archive_dir if native is not None else _safe_join_data_dir(
+        "workspaces", req.workspace_id, "agents", req.agent_id, "memory_archive")
     # Find the chunk
     chunk = store._chunks.get(req.chunk_id)
     if chunk is None:
@@ -2301,27 +2387,31 @@ def promote_chunk_endpoint(req: PromoteReq, request: Request) -> Dict[str, Any]:
     ret_count = retrieval_counts.get(req.chunk_id, 0)
 
     chunk_emb = store._chunk_embeddings.get(req.chunk_id)
-    seed_emb = None
-    try:
-        ident = fabric.ident_store.load(req.workspace_id, req.agent_id)
-        if ident:
-            seed_id = str(ident.seed.get("seed_id", "") or "")
-            if seed_id:
-                cseed = fabric.character_store.load_seed(req.workspace_id, seed_id)
-                if cseed and cseed.seed_eids:
-                    _promote_ak = fabric._agent_key(req.workspace_id, req.agent_id)
-                    graph = fabric.private_graphs.get(_promote_ak)
-                    if graph:
-                        embs = []
-                        for seid in cseed.seed_eids[:5]:
-                            ent = graph.entities.get(int(seid))
-                            if ent and hasattr(ent, "embedding") and ent.embedding is not None:
-                                embs.append(ent.embedding)
-                        if embs:
-                            import numpy as np
-                            seed_emb = np.mean(embs, axis=0)
-    except Exception as e:
-        _log.debug("Seed embedding unavailable: %s", e)
+    if native is not None:
+        from .substrate.native_archive_promotion import seed_embedding
+        seed_emb = seed_embedding(native.runtime, req.workspace_id, req.agent_id)
+    else:
+        seed_emb = None
+        try:
+            ident = fabric.ident_store.load(req.workspace_id, req.agent_id)
+            if ident:
+                seed_id = str(ident.seed.get("seed_id", "") or "")
+                if seed_id:
+                    cseed = fabric.character_store.load_seed(req.workspace_id, seed_id)
+                    if cseed and cseed.seed_eids:
+                        _promote_ak = fabric._agent_key(req.workspace_id, req.agent_id)
+                        graph = fabric.private_graphs.get(_promote_ak)
+                        if graph:
+                            embs = []
+                            for seid in cseed.seed_eids[:5]:
+                                ent = graph.entities.get(int(seid))
+                                if ent and hasattr(ent, "embedding") and ent.embedding is not None:
+                                    embs.append(ent.embedding)
+                            if embs:
+                                import numpy as np
+                                seed_emb = np.mean(embs, axis=0)
+        except Exception as e:
+            _log.debug("Seed embedding unavailable: %s", e)
 
     # Evaluate
     result = evaluate_promotion(
@@ -2334,15 +2424,21 @@ def promote_chunk_endpoint(req: PromoteReq, request: Request) -> Dict[str, Any]:
         user_approved=bool(req.force),
     )
 
+    if native is not None:
+        native.accept(result, chunk)
+
     # Execute promotion if approved
     promoted_eid = None
     if result.promote or req.force:
-        _exec_ak = fabric._agent_key(req.workspace_id, req.agent_id)
-        graph = fabric.private_graphs.get(_exec_ak)
-        if graph is None:
-            # Ensure agent is initialized
-            fabric.create_agent(req.workspace_id, req.agent_id)
+        if native is not None:
+            graph = native
+        else:
+            _exec_ak = fabric._agent_key(req.workspace_id, req.agent_id)
             graph = fabric.private_graphs.get(_exec_ak)
+            if graph is None:
+                # Ensure agent is initialized
+                fabric.create_agent(req.workspace_id, req.agent_id)
+                graph = fabric.private_graphs.get(_exec_ak)
 
         if graph:
             promoted_eid = promote_chunk(
@@ -2350,13 +2446,16 @@ def promote_chunk_endpoint(req: PromoteReq, request: Request) -> Dict[str, Any]:
                 chunk_text=chunk_text,
                 doc_id=doc_id,
                 memory_graph=graph,
-                embedder=fabric.kernel.embedder,
+                embedder=native.runtime.kernel.embedder if native is not None else fabric.kernel.embedder,
                 step=req.step,
                 extra_payload={
                     "promotion_force_requested": bool(req.force),
                     "promotion_evaluator_promote": bool(result.promote),
                 },
             )
+
+    if native is not None:
+        return native.finish(promoted_eid)
 
     return {
         "ok": True,
@@ -2384,28 +2483,32 @@ def promote_suggestions(
 
     retrieval_counts = load_retrieval_counts(archive_dir)
 
-    # Get seed embedding if available
-    seed_emb = None
-    try:
-        ident = fabric.ident_store.load(workspace_id, agent_id)
-        if ident:
-            seed_id = str(ident.seed.get("seed_id", "") or "")
-            if seed_id:
-                cseed = fabric.character_store.load_seed(workspace_id, seed_id)
-                if cseed and cseed.seed_eids:
-                    graph = fabric.private_graphs.get(fabric._agent_key(workspace_id, agent_id))
-                    if graph:
-                        import numpy as np
-                        embs = []
-                        for seid in cseed.seed_eids[:5]:
-                            ent = graph.entities.get(int(seid))
-                            if ent and hasattr(ent, "embedding") and ent.embedding is not None:
-                                embs.append(ent.embedding)
-                        if embs:
-                            seed_emb = np.mean(embs, axis=0)
-    except Exception as e:
-        _log.debug("Seed embedding unavailable: %s", e)
-
+    runtime = fabric.runtime() if hasattr(fabric, "runtime") else fabric
+    if getattr(runtime, "native_mode", False):
+        from .substrate.native_archive_promotion import seed_embedding
+        seed_emb = seed_embedding(runtime, workspace_id, agent_id)
+    else:
+        # Get seed embedding if available
+        seed_emb = None
+        try:
+            ident = fabric.ident_store.load(workspace_id, agent_id)
+            if ident:
+                seed_id = str(ident.seed.get("seed_id", "") or "")
+                if seed_id:
+                    cseed = fabric.character_store.load_seed(workspace_id, seed_id)
+                    if cseed and cseed.seed_eids:
+                        graph = fabric.private_graphs.get(fabric._agent_key(workspace_id, agent_id))
+                        if graph:
+                            import numpy as np
+                            embs = []
+                            for seid in cseed.seed_eids[:5]:
+                                ent = graph.entities.get(int(seid))
+                                if ent and hasattr(ent, "embedding") and ent.embedding is not None:
+                                    embs.append(ent.embedding)
+                            if embs:
+                                seed_emb = np.mean(embs, axis=0)
+        except Exception as e:
+            _log.debug("Seed embedding unavailable: %s", e)
     suggestions = suggest_promotions(
         archive_store=store,
         seed_embedding=seed_emb,

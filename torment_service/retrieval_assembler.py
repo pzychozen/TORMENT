@@ -148,6 +148,9 @@ def _classify_core_hit(hit: Dict[str, Any]) -> str:
     block a memory belongs to. Spirit return hits are classified
     by return mode + warmth instead of half-life.
     """
+    from .motif_options import is_motif_anchor
+    if hit.get('motif_participation') is False and is_motif_anchor(hit):
+        return BLOCK_RELATIONAL
     mtype = str(hit.get("type") or hit.get("mtype") or "")
     tier = str(hit.get("character_tier") or "")
     half_life = float(hit.get("half_life", 30.0))

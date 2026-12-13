@@ -16,7 +16,11 @@ _administration = ContextVar('torment_local_administration', default=None)
 
 def enabled():
     request = _request.get()
-    return request is not None and request[1] == 'fast-solo' and request[2] == threading.get_ident()
+    if request is not None and request[1] == 'fast-solo' and request[2] == threading.get_ident():
+        return True
+    from .live_session import current_session
+    return current_session() is not None
+
 
 def requested_mode(root):
     request = _request.get()

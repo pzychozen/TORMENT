@@ -7,6 +7,7 @@ only within explicit, same-thread query or write contexts.
 """
 
 from __future__ import annotations
+from .native_retention_contract import deployment_profile_from_payload, native_retention_enabled, NATIVE_RETENTION_CONTRACT
 from ..diagnostic_query_timing import timed
 
 from contextlib import contextmanager
@@ -324,6 +325,12 @@ class NativeProductionResourceOwner:
         self._contexts.add(context)
         return context
 
+    def recover_retention(self, *, workspace_id, agent_id=None):
+        if not native_retention_enabled(self._effective_profile):
+            return ()
+        with self._write_operation(workspace_id=workspace_id) as context:
+            return context.recover_retention(agent_id=agent_id)
+
     def open_post_write_context(
         self,
         *,
@@ -360,10 +367,6 @@ class NativeProductionResourceOwner:
         retained-context entry and every later-use guard remain independent.
         No connection or authority result is retained between operations.
         """
-        if getattr(self, '_admitted_runtime', None) is None:
-            with self.open_query_context(embedder=embedder, workspace_id=workspace_id) as context:
-                yield context
-            return
         from .admitted_runtime import owner_operation
         with owner_operation(self, workspace_id, kind='read'):
             context = self.open_query_context(embedder=embedder, workspace_id=workspace_id)
@@ -378,10 +381,6 @@ class NativeProductionResourceOwner:
         self, *, workspace_id: str | None = None,
     ) -> Iterator["NativeProductionWriteContext"]:
         """Own one freshly constructed context; routing still revalidates."""
-        if getattr(self, '_admitted_runtime', None) is None:
-            with self.open_write_context(workspace_id=workspace_id) as context:
-                yield context
-            return
         from .admitted_runtime import owner_operation
         with owner_operation(self, workspace_id):
             context = self.open_write_context(workspace_id=workspace_id)
@@ -396,10 +395,6 @@ class NativeProductionResourceOwner:
         self, *, configuration: NativePostWriteQualificationConfiguration,
     ) -> Iterator["NativeProductionPostWriteContext"]:
         """Own one fresh tail context; its run guard remains unchanged."""
-        if getattr(self, '_admitted_runtime', None) is None:
-            with self.open_post_write_context(configuration=configuration) as context:
-                yield context
-            return
         from .admitted_runtime import owner_operation
         with owner_operation(self, configuration.routing_scope.runtime_scope.workspace_id, kind='post-write'):
             context = self.open_post_write_context(configuration=configuration)
@@ -472,19 +467,26 @@ class NativeProductionResourceOwner:
             srg_process_state=self._srg_process_state,
             world_process_state=self._world_process_state,
             private_trajectory_evidence_process_state=self._private_trajectory_evidence_process_state,
+            retention_contract=NATIVE_RETENTION_CONTRACT if native_retention_enabled(self._effective_profile) else None,
         )
 
     @timed("native.owner_recovery")
     def _recover_active_runtime(self, *, workspace_id: str | None = None) -> Any:
-        resource = getattr(self, '_admitted_runtime', None)
+        resource = getattr(self,'_admitted_runtime',None)
         if resource is not None:
             return resource.resources(workspace_id)
         self._require_open()
-        agreement = self._revalidate_authority()
         if self._genesis_completion is not None:
+            # One fresh recovery supplies both agreement evidence and the
+            # workspace projection for this operation. Do not retain either.
+            _agreement, authority = self._revalidate_authority(_with_genesis_authority=True)
             if not isinstance(workspace_id, str) or not workspace_id:
                 raise NativeProductionResourceOwnerError("Genesis recovery requires an exact workspace identity")
-            return _recover_genesis_runtime(self._authority_facts.data_root, self._genesis_completion, workspace_id)
+            try:
+                return _project_recovered_genesis_workspace(authority, workspace_id)
+            except DeploymentAuthorityError as exc:
+                raise NativeProductionResourceOwnerError("production fresh Genesis recovery refused") from exc
+        agreement = self._revalidate_authority()
         if self._root_v2_completion is not None:
             if not isinstance(workspace_id, str) or not workspace_id:
                 raise NativeProductionResourceOwnerError("root-v2 recovery requires an exact workspace identity")
@@ -527,9 +529,12 @@ class NativeProductionResourceOwner:
 
     @timed("native.authority_revalidation")
     @expire_authority_on_failure
-    def _revalidate_authority(self) -> DeploymentResolution:
+    def _revalidate_authority(self, *, _with_genesis_authority: bool = False) -> DeploymentResolution | tuple[DeploymentResolution, Any]:
         self._require_open()
-        session = getattr(self, '_live_session', None)
+        resource = getattr(self, '_admitted_runtime', None)
+        if resource is not None and not resource._auditing:
+            return resource.revalidate(with_authority=_with_genesis_authority)
+        session = getattr(self, "_live_session", None)
         if session is not None:
             session.guard()
         current = _resolve_exact_agreement(
@@ -547,10 +552,13 @@ class NativeProductionResourceOwner:
             raise NativeProductionResourceOwnerError("stale production owner authority is refused")
         if _qualified_runtime_witness() != self._authority_facts.sqlite_runtime_witness:
             raise NativeProductionResourceOwnerError("production SQLite runtime witness changed")
+        recovered = None
         if self._genesis_completion is not None:
             recovered = _recover_genesis_runtime(self._authority_facts.data_root, self._genesis_completion)
             if recovered.selector_state != state or recovered.core_inspection.witness != witness:
                 raise NativeProductionResourceOwnerError("Genesis authority changed during revalidation")
+        if _with_genesis_authority:
+            return current, recovered
         return current
 
     def _require_open(self) -> None:
@@ -651,6 +659,43 @@ class NativeProductionQueryContext(_NativeProductionContext):
         super().__init__(owner)
         self._model = model
 
+    @property
+    def native_deep_enabled(self) -> bool:
+        self._require_open()
+        self._authorize_use()
+        return native_retention_enabled(self._owner._effective_profile)
+
+    def query_native_deep(self, *, workspace_id, agent_id, embedding, top_k, canonical_step):
+        self._require_open()
+        self._authorize_use()
+        from ..fabric import _agent_dir
+        from ..query_read_model import NativeQueryReadRefused
+        from .native_compression_operation import NativeCompressionOperationOwner
+        from .native_deep_query import query_native_deep
+        if not self.native_deep_enabled:
+            raise NativeQueryReadRefused("native deep retrieval is not admitted")
+        if workspace_id != self._model._workspace_id:
+            raise NativeQueryReadRefused("native deep query workspace differs")
+        scope = self._model._runtime.lookup_private(agent_id)
+        root = self._owner._authority_facts.data_root
+        directory = Path(_agent_dir(str(root),workspace_id,agent_id))/'native_retention'
+        if top_k <= 0 or not directory.exists():
+            return []
+        try:
+            with scope.open_readers() as readers:
+                operations = NativeCompressionOperationOwner(readers._qualified_connection.connection,
+                    directory,trusted_root=root,
+                    source_namespace_id=scope.memory_runtime_scope.legacy_source_namespace_id,
+                    idempotency_namespace_id=scope.fabric_routing_scope.idempotency_namespace_id,
+                    dimension=scope.representation_lane.dimension, read_only=True)
+                try:
+                    return query_native_deep(operations,data_dir=str(root),workspace_id=workspace_id,
+                        agent_id=agent_id,embedding=embedding,top_k=top_k,canonical_step=canonical_step)
+                finally:
+                    operations.close_checked()
+        except Exception as exc:
+            raise NativeQueryReadRefused("native deep evidence or source binding could not be verified") from exc
+
     def private_lane(self, workspace_id: str, agent_id: str) -> QualifiedQueryLane:
         self._require_open()
         lane = self._model.private_lane(workspace_id, agent_id)
@@ -696,6 +741,33 @@ class NativeProductionWriteContext(_NativeProductionContext):
         super().__init__(owner)
         self._runtime = runtime
         self._router = router
+
+    def motif_maintenance(self, **kwargs):
+        self._require_open()
+        self._authorize_use()
+        current = self._owner._recover_active_runtime(workspace_id=self._runtime.workspace_id)
+        if not _same_runtime_shape(current, self._runtime):
+            raise NativeProductionResourceOwnerError("motif workflow scope facts became stale")
+        return self._router.motif_maintenance(**kwargs)
+
+    def recover_retention(self, *, agent_id=None):
+        self._require_open()
+        self._authorize_use()
+        if not native_retention_enabled(self._owner._effective_profile):
+            return ()
+        from .connection import open_existing_native_core_connection
+        from .native_retention_runtime import recover_native_retention
+        runtime=self._owner._recover_active_runtime(workspace_id=self._runtime.workspace_id)
+        capability=self._owner._new_routing_capability(runtime)
+        scopes=(runtime.lookup_private(agent_id),) if agent_id is not None else runtime.scopes
+        recovered=[]
+        with open_existing_native_core_connection(runtime.native_core_database_path) as opened:
+            for scope in scopes:
+                private=scope.fabric_routing_scope
+                if private.runtime_scope.scope_kind=='PRIVATE_AGENT':
+                    recovered.extend(recover_native_retention(opened.connection,capability=capability,
+                        private_scope=private,data_root=self._owner._authority_facts.data_root))
+        return tuple(recovered)
 
     def route(
         self,
@@ -915,7 +987,7 @@ def _require_root_v2_record_agreement(
     completion: RootAdmissionCompletionWitness,
 ) -> None:
     try:
-        stored_profile = QualifiedDeploymentProfile(**record.effective_profile_payload)
+        stored_profile = deployment_profile_from_payload(record.effective_profile_payload)
     except (TypeError, ValueError, DeploymentAuthorityError) as exc:
         raise NativeProductionResourceOwnerError("root-v2 stored profile is invalid") from exc
     scope_digest = root_runtime_scope_plan_digest(

@@ -87,13 +87,19 @@ def merge_candidates_for_geometry(
 class MotifSuggestionWorkflowStore:
     """The retained JSON/JSONL owner for merge suggestions and diagnostic events."""
 
-    def __init__(self, data_dir: str, workspace_id: str, domain_id: str) -> None:
+    def __init__(self, data_dir: str, workspace_id: str, domain_id: str,
+                 *, private_agent_id: str | None = None) -> None:
         self.workspace_id = safe_slug(workspace_id, "workspace_id")
         self.domain_id = safe_slug(domain_id, "domain_id")
         self.data_dir = _canonical_storage_root(data_dir)
-        motif_dir = os.path.realpath(
-            os.path.join(self.data_dir, "workspaces", self.workspace_id, "domains", self.domain_id)
-        )
+        self.private_agent_id = (safe_slug(private_agent_id, "agent_id")
+                                 if private_agent_id is not None else None)
+        parts = ("domains", self.domain_id) if private_agent_id is None else (
+            "agents", self.private_agent_id, "private", "motif_workflows", self.domain_id)
+        # The old domain workflow remains the shared owner. Never reinterpret
+        # its unqualified IDs as a particular character's private suggestions.
+        motif_dir = os.path.realpath(os.path.join(
+            self.data_dir, "workspaces", self.workspace_id, *parts))
         if not motif_dir.startswith(self.data_dir + os.sep):
             raise ValueError(f"Motif workflow path escapes base: {motif_dir!r}")
         os.makedirs(motif_dir, exist_ok=True)
@@ -132,6 +138,8 @@ class MotifSuggestionWorkflowStore:
         item.setdefault("ts", _now_ts())
         item.setdefault("workspace_id", self.workspace_id)
         item.setdefault("domain_id", self.domain_id)
+        if self.private_agent_id is not None:
+            item.setdefault("agent_id", self.private_agent_id)
         with open(self._guard(self.events_path), "a", encoding="utf-8") as handle:
             handle.write(json.dumps(item, ensure_ascii=False) + "\n")
 
@@ -322,6 +330,7 @@ class NativeMotifMaintenanceAdapter:
         workspace_id: str,
         domain_id: str,
         merge_mutator: Any | None = None,
+        private_agent_id: str | None = None,
     ) -> None:
         if not hasattr(geometry, "list_motifs") or not hasattr(geometry, "domain_ids"):
             raise ValueError("native motif maintenance requires motif geometry semantics")
@@ -329,7 +338,8 @@ class NativeMotifMaintenanceAdapter:
             raise ValueError("native motif maintenance domain is not represented by its geometry")
         self._geometry = geometry
         self._domain_id = domain_id
-        self._workflow = MotifSuggestionWorkflowStore(data_dir, workspace_id, domain_id)
+        self._workflow = MotifSuggestionWorkflowStore(
+            data_dir, workspace_id, domain_id, private_agent_id=private_agent_id)
         if merge_mutator is not None and not hasattr(merge_mutator, "merge_suggestion"):
             raise ValueError("native motif merge mutator requires merge_suggestion semantics")
         self._merge_mutator = merge_mutator

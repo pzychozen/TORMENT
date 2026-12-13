@@ -62,6 +62,8 @@ class NativeCharacterSeedPlantRuntimeConfiguration:
     representation_lane: NativeRepresentationLane
     embedder: Any = field(repr=False, compare=False)
     now_ts: Callable[[], int] = field(default=lambda: int(time.time()), repr=False, compare=False)
+    seed_crystal_enabled: bool = False
+    motif_memory_enabled: bool = True
 
     def __post_init__(self) -> None:
         for name in ("workspace_id", "agent_id", "domain_id", "parent_native_operation_key"):
@@ -71,6 +73,10 @@ class NativeCharacterSeedPlantRuntimeConfiguration:
             raise ValueError("routing_scope must be NativeFabricRoutingScope")
         if not isinstance(self.representation_lane, NativeRepresentationLane):
             raise ValueError("representation_lane must be NativeRepresentationLane")
+        if type(self.seed_crystal_enabled) is not bool:
+            raise ValueError("seed_crystal_enabled must be boolean")
+        if type(self.motif_memory_enabled) is not bool:
+            raise ValueError("motif_memory_enabled must be boolean")
         if not callable(self.now_ts):
             raise ValueError("now_ts must be callable")
         if (
@@ -117,7 +123,7 @@ class NativeCharacterSeedPlantResult:
     seed_definition_digest: str
     seed_eids: tuple[int, ...]
     seed_motif_id: str
-    seed_motif_object_id: UUID
+    seed_motif_object_id: UUID | None
     sources: tuple[NativeCharacterSeedSourceResult, ...]
     state: str = "COMPLETE"
 
@@ -174,7 +180,8 @@ class NativeCharacterSeedPlantRuntime:
             vectors.append(vector)
             if _test_interrupt_after_concept == index:
                 raise RuntimeError("forced interruption after committed Character seed concept")
-        motif_id, motif_object_id = self._ensure_seed_motif(request, sources, vectors)
+        motif_id, motif_object_id = (self._ensure_seed_motif(request, sources, vectors)
+                                    if self._config.motif_memory_enabled else ("", None))
         return NativeCharacterSeedPlantResult(
             definition_digest, tuple(source.eid for source in sources), motif_id,
             motif_object_id, tuple(sources),
@@ -210,6 +217,10 @@ class NativeCharacterSeedPlantRuntime:
                 source.object_id, source.revision_id, source.eid, source.provenance_id,
                 ready.representation_id, index, concept, source.payload_sha256, source.created_ts,
             ))
+            if not self._config.motif_memory_enabled:
+                if boosted is not None:
+                    raise SubstrateInvariantViolation("motif OFF seed has a basin receipt")
+                continue
             decision = self._operation_result(self._motif_key(request.seed.seed_id, f"DECISION:{index}"))
             if decision is not None:
                 self._verify_motif_decision_receipt(request.seed.seed_id, source, decision)
@@ -220,6 +231,8 @@ class NativeCharacterSeedPlantRuntime:
                 affected.update((decision.parent_motif_object_id, decision.child_motif_object_id))
             else:
                 affected.add(decision.motif_object_id)
+        if not self._config.motif_memory_enabled:
+            return NativeCharacterSeedPlantResult(digest, tuple(v.eid for v in sources), "", None, tuple(sources))
         if boosted is None:
             return None
         if isinstance(boosted, NativeMotifSplitResult) or boosted.motif_object_id not in affected:
@@ -285,6 +298,10 @@ class NativeCharacterSeedPlantRuntime:
                 character_name=request.seed.character_name, seed_definition_digest=definition_digest,
                 concept_index=index, concept=concept, embedding_sha256=stored["embedding_sha256"],
             )
+            if self._config.seed_crystal_enabled:
+                expected["seed_crystal_enabled"] = True
+            if not self._config.motif_memory_enabled:
+                expected["motif_memory_enabled"] = False
             if _source_retry_contract(stored) != expected:
                 raise SubstrateIdempotencyConflict("Character seed source idempotency intent differs")
             digest = stored["embedding_sha256"]
@@ -301,7 +318,8 @@ class NativeCharacterSeedPlantRuntime:
         committed_payload = json.loads(view.payload)
         state = _seed_state(self._config.routing_scope, self._config.agent_id, request,
                             index, concept, source.created_ts, source.provenance_id,
-                            _recovered_lifecycle=committed_payload["lifecycle_status"])
+                            _recovered_lifecycle=committed_payload["lifecycle_status"],
+                            seed_crystal_enabled=self._config.seed_crystal_enabled)
         identity = self._connection.execute("SELECT identity_namespace_id,object_kind FROM objects WHERE object_id=?",
                                             (source.object_id.bytes,)).fetchone()
         aliases = self._connection.execute(
@@ -435,7 +453,8 @@ class NativeCharacterSeedPlantRuntime:
         )
         state = _seed_state(
             self._config.routing_scope, self._config.agent_id, request, index, concept,
-            created_ts, UUID(bytes=provenance_id)
+            created_ts, UUID(bytes=provenance_id),
+            seed_crystal_enabled=self._config.seed_crystal_enabled
         )
         eid = _allocate_eid(tx, self._config.routing_scope.runtime_scope.legacy_source_namespace_id)
         tx.execute(
@@ -735,6 +754,8 @@ class NativeCharacterSeedPlantRuntime:
             "seed_id": request.seed.seed_id, "character_name": request.seed.character_name,
             "seed_definition_digest": definition_digest, "concept_index": index, "concept": concept,
             "embedding_sha256": _sha(vector), "created_ts": created_ts,
+            **({"seed_crystal_enabled": True} if self._config.seed_crystal_enabled else {}),
+            **({"motif_memory_enabled": False} if not self._config.motif_memory_enabled else {}),
         })
 
 
@@ -749,7 +770,8 @@ def _seed_provenance(seed: CharacterSeed, definition_digest: str, index: int) ->
 
 
 def _seed_state(scope: NativeFabricRoutingScope, agent_id: str, request: NativeCharacterSeedPlantRequest,
-                index: int, concept: str, created_ts: int, provenance_id: UUID, *, _recovered_lifecycle=None) -> ObjectState:
+                index: int, concept: str, created_ts: int, provenance_id: UUID, *, _recovered_lifecycle=None,
+                seed_crystal_enabled: bool = False) -> ObjectState:
     payload: dict[str, Any] = {
         "summary": concept, "type": "seed_canon", "memory_class": "core", "strength": .95,
         "confidence": .95, "canon": True, "created_at": request.step, "created_ts": created_ts,
@@ -757,6 +779,9 @@ def _seed_state(scope: NativeFabricRoutingScope, agent_id: str, request: NativeC
         "user_id": agent_id, "seed_id": request.seed.seed_id,
         "character_name": request.seed.character_name, "tier": "core_identity", "seed_concept_index": index,
     }
+    if seed_crystal_enabled:
+        from torment_service.srg_engine import create_crystal_state
+        payload["srg"] = create_crystal_state().to_dict()
     if _recovered_lifecycle is not None:
         # Recovery validates the committed envelope, including its historical
         # clock stamp. Fresh creation keeps the unchanged stamping path below.
@@ -821,7 +846,16 @@ def _source_retry_contract(value: dict[str, Any]) -> dict[str, Any]:
         "character_name", "seed_definition_digest", "concept_index", "concept", "embedding_sha256",
     )
     try:
-        return {key: value[key] for key in keys}
+        result = {key: value[key] for key in keys}
+        if "seed_crystal_enabled" in value:
+            if value["seed_crystal_enabled"] is not True:
+                raise SubstrateInvariantViolation("seed crystal source declaration is malformed")
+            result["seed_crystal_enabled"] = True
+        if "motif_memory_enabled" in value:
+            if value["motif_memory_enabled"] is not False:
+                raise SubstrateInvariantViolation("motif OFF seed source declaration is malformed")
+            result["motif_memory_enabled"] = False
+        return result
     except (KeyError, TypeError) as exc:
         raise SubstrateInvariantViolation("Character seed source retry contract is malformed") from exc
 

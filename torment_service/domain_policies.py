@@ -146,8 +146,6 @@ def _posture_domains(posture, domains=None):
         return ("personal",)
     require(type(domains) in (list, tuple), "explicit declared Hivemind domains required")
     validate_domains({"domains": list(domains)})
-    require(all(domain in DEFAULT_DOMAIN_POLICIES for domain in domains),
-        "Hivemind initial policy requires known built-in domains")
     return tuple(domains)
 
 
@@ -172,7 +170,9 @@ def resolve_initial_policy(posture: str, *, domains=None) -> bytes:
     from .external_owner_json import owner_bytes
 
     declared = _posture_domains(posture, domains)
-    resolved = {domain: {**DEFAULT_DOMAIN_POLICIES[domain], "auto_merge_motifs": False} for domain in declared}
+    # Match Workspace's existing custom-domain default; freeze it in the owner.
+    resolved = {domain: {**DEFAULT_DOMAIN_POLICIES.get(domain, DEFAULT_DOMAIN_POLICIES['research']),
+                         "auto_merge_motifs": False} for domain in declared}
     raw = owner_bytes({"policies": resolved})
     validate_initial_policy(raw, posture, domains=domains)
     return raw

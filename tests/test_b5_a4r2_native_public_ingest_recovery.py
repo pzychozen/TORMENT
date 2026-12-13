@@ -66,7 +66,9 @@ def _executor(tmp_path: Path):
         data_root=root, effective_profile=profile, agreement=agreement,
         admission_descriptor_path=descriptor,
     )
-    fabric = TormentFabric(data_dir=str(tmp_path / "fabric"))
+    # R19 publication requires the real identity store and native owner to
+    # share their qualified home. Preserve all R02 numerical assertions.
+    fabric = TormentFabric(data_dir=str(root))
     fabric.kernel.embedder = _Embedder()
     workspace = fabric.get_workspace("orchard", domains=["personal", "research", "archive"])
     # This recovery fixture exercises the existing core native post-write
@@ -456,6 +458,10 @@ def test_restart_w5_partial_post_write_converges_without_duplicate_native_effect
         with pytest.raises(NativePublicIngestInterruption, match="post-write tail"):
             executor.execute(_request("restart-w5"))
         after_partial = _native_durable_counts(owner)
+        from torment_service.substrate.native_general_proposal import PREFIX
+        assert _native_operation_count(owner, PREFIX + ":PLAN:") == 0
+        assert _native_operation_count(owner, PREFIX + ":APPLIED:") == 0
+        receipts_before = _receipt_effect_counts(owner)
         # Restore the unchanged tail, then recreate its B5-A3 process-local
         # state over the same active core before recovery.
         monkeypatch.setattr(LegacyFabricPostWriteAdapter, "_run_world_step", original)
@@ -463,8 +469,12 @@ def test_restart_w5_partial_post_write_converges_without_duplicate_native_effect
         assert restarted.execute(_request("restart-w5"))["stored"] is True
         after_recovery = _native_durable_counts(reopened)
         assert after_recovery[:-1] == after_partial[:-1]
-        # The only new durable row is the immutable public COMPLETE receipt.
-        assert after_recovery[-1] == after_partial[-1] + 1
+        # Current new operations additionally own R19's two non-semantic child
+        # receipts. Name each expected effect rather than hiding it in a total.
+        assert after_recovery[-1] == after_partial[-1] + 3
+        assert _native_operation_count(reopened, PREFIX + ":PLAN:") == 1
+        assert _native_operation_count(reopened, PREFIX + ":APPLIED:") == 1
+        assert _receipt_effect_counts(reopened) == (receipts_before[0] + 1, 0, 0)
         assert _native_operation_count(reopened, "NATIVE_FABRIC_NEW_MEMORY:SOURCE:") == 1
     finally:
         fabric.close()

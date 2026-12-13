@@ -87,6 +87,12 @@ def contextual_abstention_enabled() -> bool:
     return os.environ.get("TORMENT_CONTEXTUAL_ABSTENTION", "0").strip() == "1"
 
 
+def _character_state_for_spine(fabric, workspace_id, agent_id):
+    if getattr(fabric, "native_mode", False):
+        return fabric.get_character_state(workspace_id, agent_id)
+    return fabric.character_store.load_state(workspace_id, agent_id)
+
+
 def _harvest_geometric_context(fabric, workspace_id: str, agent_id: str,
                                live_social: bool = False):
     """Harvest real geometric context from kernel + character state.
@@ -110,9 +116,9 @@ def _harvest_geometric_context(fabric, workspace_id: str, agent_id: str,
 
         # Character state: drift, basin info
         char_state = None
-        if hasattr(fabric, "character_store"):
+        if getattr(fabric, "native_mode", False) or hasattr(fabric, "character_store"):
             try:
-                cstate = fabric.character_store.load_state(workspace_id, agent_id)
+                cstate = _character_state_for_spine(fabric, workspace_id, agent_id)
                 if cstate:
                     char_state = {
                         "seed_id": getattr(cstate, "seed_id", ""),
@@ -783,7 +789,7 @@ def _fast_query_state(fabric, ctx: RequestContext, payload: Dict[str, Any]) -> D
 
     # Character state
     try:
-        cstate = fabric.character_store.load_state(ws_id, agent_id)
+        cstate = _character_state_for_spine(fabric, ws_id, agent_id)
         if cstate:
             result["character"] = {
                 "drift_score": float(cstate.drift_score),
@@ -1056,7 +1062,7 @@ def _full_cognition(fabric, ctx: RequestContext, req: SpineRequest) -> Dict[str,
     # Build character function
     def character_fn(ws_id, ag_id):
         try:
-            cstate = fabric.character_store.load_state(ws_id, ag_id)
+            cstate = _character_state_for_spine(fabric, ws_id, ag_id)
             if cstate:
                 return {
                     "drift_score": float(cstate.drift_score),
@@ -1237,7 +1243,9 @@ class SpineRouteDecision:
 
 def _auto_escalation_can_redirect(operation: str) -> bool:
     """Return whether ordinary auto-escalation may change this operation's path."""
-    return operation != "ingest"
+    # These explicit mutations keep their supported execution owner in AUTO.
+    # Escalation diagnostics remain available; FULL is still explicit.
+    return operation not in {"ingest", "collective_reingest"}
 
 
 def _load_route_character_observables(fabric, workspace_id: str, agent_id: str) -> Dict[str, Any]:
@@ -1247,7 +1255,7 @@ def _load_route_character_observables(fabric, workspace_id: str, agent_id: str) 
         "relational_count": 0,
     }
     try:
-        cstate = fabric.character_store.load_state(workspace_id, agent_id)
+        cstate = _character_state_for_spine(fabric, workspace_id, agent_id)
     except Exception as e:
         logger.debug("Failed to load drift state for route decision %s/%s: %s", workspace_id, agent_id, e)
         return out

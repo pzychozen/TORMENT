@@ -36,6 +36,18 @@ DEFAULT_AGENT_OVERLAY = {
     "stability_guard": 0.8,
 }
 
+# Mutable fields written together by Fabric._proposal_allowed, not authored
+# initialization or configurable rate/threshold fields.
+_PROPOSAL_RUNTIME_KEYS = frozenset({
+    "auto_propose_window_start_ts", "auto_propose_window_count", "auto_propose_last_ts",
+})
+
+
+# Existing optional Fabric admission override, not a proposal counter or an
+# initial Genesis field. Absence retains the consumer's unchanged default.
+_OPTIONAL_RUNTIME_OVERLAY_KEYS = frozenset({"write_band"})
+
+
 def clamp01(x: float) -> float:
     return 0.0 if x < 0.0 else 1.0 if x > 1.0 else float(x)
 
@@ -99,8 +111,14 @@ class IdentityStore:
         )
 
     @staticmethod
-    def identity_from_strict_json(raw: bytes) -> AgentIdentity:
-        """Decode complete onboarding evidence without runtime fallback/defaults."""
+    def identity_from_strict_json(raw: bytes, *, allow_runtime_overlay: bool = False) -> AgentIdentity:
+        """Decode exact identity evidence; explicitly distinguish runtime counters.
+
+        Initial identity creation remains closed to its ten authored fields.
+        Continuing owners also accept the existing optional admission override
+        and proposal bookkeeping. Both retain strict numeric validation; neither
+        path supplies defaults or changes the stable identity projection.
+        """
         from .substrate.genesis_contracts import IDENTITY_SEED_KEYS, INITIAL_OVERLAY_KEYS
 
         value = _owner_json.strict_object(raw)
@@ -129,7 +147,22 @@ class IdentityStore:
             _owner_json.nonempty_text(seed["character_name"], "character_name")
         else:
             _owner_json.require(seed["seed_id"] == "" and seed["seed_text"] == "", "invalid disabled seed declaration")
-        overlay = _owner_json.exact_keys(value["overlay"], INITIAL_OVERLAY_KEYS.split(), "identity overlay")
+        initial_keys = set(INITIAL_OVERLAY_KEYS.split())
+        overlay = value["overlay"]
+        if allow_runtime_overlay:
+            _owner_json.require(type(overlay) is dict and initial_keys <= set(overlay)
+                and set(overlay) <= initial_keys | _OPTIONAL_RUNTIME_OVERLAY_KEYS | _PROPOSAL_RUNTIME_KEYS,
+                "identity overlay has missing or unexpected fields")
+            for key in _PROPOSAL_RUNTIME_KEYS & set(overlay):
+                counter = overlay[key]
+                # The existing ordinary loader converts overlay numbers to
+                # floats. Preserve that representation without accepting
+                # fractions, booleans, strings or negative bookkeeping.
+                _owner_json.require(type(counter) in (int, float) and counter >= 0
+                    and (type(counter) is int or counter.is_integer()),
+                    f"{key} must be a nonnegative whole number")
+        else:
+            _owner_json.exact_keys(overlay, initial_keys, "identity overlay")
         _owner_json.require(all(type(v) in (int, float) for v in overlay.values()), "overlay values must be numeric")
         return AgentIdentity(**value)
 
@@ -139,11 +172,11 @@ class IdentityStore:
         value = ident.to_dict()
         return {key: value[key] for key in ("workspace_id", "agent_id", "seed", "created_ts")}
 
-    def read_strict_for_onboarding(self, workspace_id: str, agent_id: str) -> Optional[AgentIdentity]:
+    def read_strict_for_onboarding(self, workspace_id: str, agent_id: str, *, allow_runtime_overlay: bool = False) -> Optional[AgentIdentity]:
         raw = _owner_json.read_optional_owner(self._onboarding_path(workspace_id, agent_id))
         if raw is None:
             return None
-        existing = self.identity_from_strict_json(raw)
+        existing = self.identity_from_strict_json(raw, allow_runtime_overlay=allow_runtime_overlay)
         _owner_json.require(existing.workspace_id == workspace_id and existing.agent_id == agent_id,
                             "persistent identity declaration conflicts with requested IDs")
         return existing
@@ -174,7 +207,7 @@ class IdentityStore:
         """Read-only stable witness verification, separate from initial equality."""
         _owner_json.require(isinstance(expected_identity, AgentIdentity), "expected identity must be typed")
         expected = self.identity_from_strict_json(_owner_json.owner_bytes(expected_identity.to_dict()))
-        existing = self.read_strict_for_onboarding(expected.workspace_id, expected.agent_id)
+        existing = self.read_strict_for_onboarding(expected.workspace_id, expected.agent_id, allow_runtime_overlay=True)
         _owner_json.require(existing is not None and _owner_json.exact_json(self.stable_identity_projection(existing)) ==
                             _owner_json.exact_json(self.stable_identity_projection(expected)), "stable identity conflicts with intent")
         return existing
@@ -209,20 +242,60 @@ class IdentityStore:
 
     def save(self, ident: AgentIdentity) -> None:
         from .substrate.admitted_runtime import identity_write
-        with identity_write(self,ident):
-            p = self._path(ident.workspace_id, ident.agent_id)
-            os.makedirs(os.path.dirname(p), exist_ok=True)
+        from pathlib import Path
+        from .atomic_publication import _replacement_lock, _replace_if_exact_predecessor_locked
+        p = Path(self._path(ident.workspace_id, ident.agent_id))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with _replacement_lock(p), identity_write(self,ident):
+            before = p.read_bytes() if p.exists() else None
             ident.updated_ts = _now_ts()
-            with open(p, "w", encoding="utf-8") as f:
-                json.dump(ident.to_dict(), f, indent=2, sort_keys=True)
+            content = json.dumps(ident.to_dict(), indent=2, sort_keys=True).encode("utf-8")
+            if before is None:
+                publish_if_absent(p, content)
+                if p.read_bytes() != content: raise PersistentIdentityCollisionError("identity appeared during save")
+            else:
+                _replace_if_exact_predecessor_locked(p, before, content)
 
-    def create(self, workspace_id: str, agent_id: str, seed: Optional[Dict[str, Any]] = None) -> AgentIdentity:
+    def apply_native_proposal_counters(self, workspace_id, agent_id, stable_identity, before, after):
+        """R19 caller holds this identity's publication lock; preserve other fields."""
+        from pathlib import Path
+        from .atomic_publication import _replace_if_exact_predecessor_locked, PublicationConflict
+        from .substrate.admitted_runtime import identity_write
+        p = Path(self._path(workspace_id, agent_id)); raw = p.read_bytes()
+        current = self.identity_from_strict_json(raw, allow_runtime_overlay=True)
+        if (current.workspace_id != workspace_id or current.agent_id != agent_id
+                or self.stable_identity_projection(current) != stable_identity):
+            raise PublicationConflict("proposal identity owner differs")
+        if not set(before) <= _PROPOSAL_RUNTIME_KEYS or set(after) != _PROPOSAL_RUNTIME_KEYS:
+            raise PublicationConflict("proposal counter fields differ")
+        value = json.loads(raw)
+        for snapshot in (before, after):
+            candidate = dict(value, overlay={**{k:v for k,v in value['overlay'].items() if k not in _PROPOSAL_RUNTIME_KEYS}, **snapshot})
+            self.identity_from_strict_json(json.dumps(candidate).encode(), allow_runtime_overlay=True)
+        counters = {k:current.overlay[k] for k in _PROPOSAL_RUNTIME_KEYS if k in current.overlay}
+        if counters == after: return
+        if counters != before: raise PublicationConflict("proposal counter predecessor differs")
+        value['overlay'].update(after)
+        value['updated_ts'] = _now_ts()
+        candidate = self.identity_from_strict_json(json.dumps(value).encode(), allow_runtime_overlay=True)
+        with identity_write(self, candidate):
+            _replace_if_exact_predecessor_locked(p, raw, json.dumps(value, indent=2, sort_keys=True).encode('utf-8'))
+
+    def create(self, workspace_id: str, agent_id: str, seed: Optional[Dict[str, Any]] = None, *, initial_overlay: Optional[Dict[str, float]] = None) -> AgentIdentity:
         seed = seed or DEFAULT_AGENT_SEED
+        overlay = dict(DEFAULT_AGENT_OVERLAY)
+        if initial_overlay is not None:
+            import math
+            if not isinstance(initial_overlay, dict) or set(initial_overlay) - set(overlay):
+                raise ValueError("Initial overlay contains unknown configuration fields")
+            if any(type(v) not in (int, float) or not math.isfinite(v) for v in initial_overlay.values()):
+                raise ValueError("Initial overlay values must be finite numbers")
+            overlay.update(initial_overlay)
         ident = AgentIdentity(
             workspace_id=workspace_id,
             agent_id=agent_id,
             seed=seed,
-            overlay={k: float(v) for k, v in DEFAULT_AGENT_OVERLAY.items()},
+            overlay={k: float(v) for k, v in overlay.items()},
             created_ts=_now_ts(),
             updated_ts=_now_ts(),
         )

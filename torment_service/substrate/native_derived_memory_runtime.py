@@ -71,8 +71,11 @@ class NativeDerivedMemoryRuntimeConfiguration:
     seed_eids: tuple[int, ...] = ()
     governance: NativeMemoryGovernanceFacts = field(default_factory=NativeMemoryGovernanceFacts)
     now_ts: Callable[[], int] = field(default=lambda: int(time.time()), repr=False, compare=False)
+    motif_memory_enabled: bool = True
 
     def __post_init__(self) -> None:
+        if type(self.motif_memory_enabled) is not bool:
+            raise ValueError("motif_memory_enabled must be Boolean")
         for field_name in ("workspace_id", "agent_id", "domain_id", "parent_native_operation_key", "embedder_provider", "embedder_model"):
             if not isinstance(getattr(self, field_name), str) or not getattr(self, field_name):
                 raise ValueError(f"{field_name} must be non-empty text")
@@ -134,6 +137,8 @@ class NativeDerivedMemoryRuntime(DerivedMemoryRuntimePort):
         )
 
     def maybe_emit_identity_anchor(self, context: DerivedMemoryRuntimeContext) -> int | None:
+        if not self._config.motif_memory_enabled:
+            return None
         # D0: a shared trigger is inapplicable to private identity-anchor
         # semantics.  This must precede all qualified-scope assertions and
         # SQLite/side-store activity so no cross-scope provenance is read or
@@ -148,6 +153,11 @@ class NativeDerivedMemoryRuntime(DerivedMemoryRuntimePort):
         seen = state.get("motifs", {}) or {}
         if not isinstance(seen, Mapping):
             seen = {}
+        # R11: a committed child already owns the original decision. Finish
+        # its representation/side state before consulting today's geometry.
+        recovered = self._recover_identity_anchor(context, state, seen)
+        if recovered is not None:
+            return recovered
         catalog = {
             item.read_model.runtime_motif_id: item
             for item in self._motifs.list_runtime_motifs(
@@ -241,7 +251,99 @@ class NativeDerivedMemoryRuntime(DerivedMemoryRuntimePort):
             return result.source.eid
         return None
 
+    def _recover_identity_anchor(self, context, state, seen) -> int | None:
+        service = NativeDerivedMemoryCreationService(self._connection)
+        for motif_id in context.motif_ids:
+            child_key = derived_child_operation_key(
+                parent_native_operation_key=self._config.parent_native_operation_key,
+                operation_kind=DerivedMemoryCreateKind.IDENTITY_ANCHOR_CREATE.value,
+                semantic_discriminator=f"{context.domain_id}:{motif_id}:{context.step}",
+            )
+            source = service.committed_source(
+                idempotency_namespace_id=self._config.idempotency_namespace_id,
+                idempotency_key=child_key,
+            )
+            if source is None:
+                continue
+            original = self._reads.get_memory_revision(
+                legacy_source_namespace_id=self._config.legacy_source_namespace_id,
+                eid=source.eid, revision_id=source.memory_revision_id,
+            )
+            payload = original.payload
+            if not (source.operation_kind == DerivedMemoryCreateKind.IDENTITY_ANCHOR_CREATE
+                    and original.semantic_scope_id == self._config.semantic_scope_id
+                    and payload.get("workspace_id") == context.workspace_id
+                    and payload.get("agent_id") == context.agent_id
+                    and payload.get("domain_id") == context.domain_id
+                    and payload.get("scope") == "private"
+                    and payload.get("anchor_for_motif") == motif_id
+                    and payload.get("created_at") == context.step):
+                raise RuntimeError("identity anchor recovery source does not match its owner/context")
+            # Use the original decision facts, not a later member count, label,
+            # seed overlap or wall-clock timestamp. Re-embedding is checked by
+            # the unchanged typed writer against the original vector digest.
+            fields = {k: payload[k] for k in (
+                "workspace_id", "domain_id", "scope", "agent_id",
+                "anchor_for_motif", "anchor_member_count", "anchor_label",
+                "anchor_affect_sensitive", "anchor_origin", "anchor_source",
+                "seed_overlap_count", "seed_aligned", "source_member_eids",
+                "embedding_provider", "embedding_model", "embedding_dim", "embedding_checksum",
+            )}
+            request = NativeDerivedMemoryCreationRequest(
+                operation_kind=DerivedMemoryCreateKind.IDENTITY_ANCHOR_CREATE,
+                legacy_source_namespace_id=self._config.legacy_source_namespace_id,
+                memory_identity_namespace_id=self._config.memory_identity_namespace_id,
+                semantic_scope_id=self._config.semantic_scope_id,
+                idempotency_namespace_id=self._config.idempotency_namespace_id,
+                idempotency_key=child_key, summary=payload["summary"],
+                strength=payload["strength"], confidence=payload["confidence"],
+                half_life_days=payload["half_life"], user_id=context.agent_id,
+                logical_step=context.step, created_ts=payload["created_ts"],
+                payload_fields=fields, provenance=self._provenance("identity_anchor"),
+                governance=self._config.governance, embedding=self._embed(payload["summary"]),
+                expected_dimension=self._config.expected_dimension,
+            )
+            self._world.ensure_initialized()
+            result = service.create(request, on_source_committed=self._register_fresh)
+            previous = seen.get(motif_id) or {}
+            previous_eid = _nonnegative_int(previous.get("last_eid", 0))
+            # A later completed observation owns its newer side-state entry.
+            # Completing this older child must not move that entry backwards.
+            if _as_int(previous.get("last_step", -10**9), -10**9) <= context.step:
+                if previous_eid and previous_eid != result.source.eid:
+                    try:
+                        current = self._reads.get_memory_by_eid(
+                            legacy_source_namespace_id=self._config.legacy_source_namespace_id,
+                            eid=previous_eid,
+                        )
+                        if not (current.payload.get("anchor_retired")
+                                and current.payload.get("anchor_superseded_by") == result.source.eid):
+                            self._publish_lifecycle(
+                                eid=previous_eid,
+                                patch=IdentityAnchorLifecyclePatch.superseded(
+                                    anchor_superseded_by=result.source.eid,
+                                    anchor_merged_into=result.source.eid,
+                                    last_reinforced=context.step,
+                                ),
+                                discriminator=f"emit:{motif_id}:{previous_eid}:{result.source.eid}:{context.step}",
+                            )
+                    except Exception as exc:
+                        _LOG.debug("native anchor recovery retire failed: %s", exc)
+                entry = {"last_step": int(context.step),
+                         "count_at_create": int(payload["anchor_member_count"]),
+                         "last_eid": result.source.eid}
+                if dict(previous) != entry:
+                    next_seen = dict(seen); next_seen[motif_id] = entry
+                    state["motifs"] = next_seen
+                    self._config.side_store.save_anchor_state(
+                        workspace_id=context.workspace_id, agent_id=context.agent_id, state=state,
+                    )
+            return result.source.eid
+        return None
+
     def refine_identity_anchors(self, context: DerivedMemoryRuntimeContext) -> None:
+        if not self._config.motif_memory_enabled:
+            return
         # See ``maybe_emit_identity_anchor``: historical private anchors are
         # never refined in response to a shared trigger.
         if context.trigger_scope == "shared":

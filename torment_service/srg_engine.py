@@ -186,6 +186,7 @@ def assign_band(
     phase_duration: int = 0,
     character_mode: str = "",
     num_bands: int = DEFAULT_NUM_BANDS,
+    character_bands: Dict[str, int] | None = None,
 ) -> int:
     """Assign a memory to a golden tower band.
 
@@ -197,6 +198,12 @@ def assign_band(
     For non-character memories, band is driven by coherence + duration.
     High coherence + long duration → lower bands (more stable).
     """
+    if character_bands is not None:
+        if character_mode and character_mode in character_bands:
+            return character_bands[character_mode]
+        character_mode = ""
+    # Explicit legacy low-level mode arguments remain supported. Ordinary
+    # formation always supplies its scoped map (including an empty map).
     if character_mode == "playful":
         return 0
     if character_mode == "protector":
@@ -358,35 +365,17 @@ def create_crystal_state(seed_coherence: float = 0.95) -> SRGMemoryState:
 # Character mode detection
 # ============================================================================
 
-CHARACTER_MODE_KEYWORDS: Dict[str, set] = {
-    "playful": {
-        "playful", "mischievous", "curious", "enthusiastic", "imaginative",
-        "spark", "delight", "whimsical", "lighthearted", "tease",
-    },
-    "protector": {
-        "fierce", "protective", "guardian", "strong", "defend",
-        "loyal", "vigilant", "shield", "resolve", "intensity",
-    },
-    "self": {
-        "bond", "identity", "core", "soul", "true", "authentic",
-        "essence", "fundamental", "deep", "real",
-    },
-}
+from .srg_character_modes import CHARACTER_MODE_KEYWORDS
 
 
-def detect_character_mode(text: str) -> str:
-    """Detect which character mode the observation resonates with.
+def detect_character_mode(text: str, character_modes=None) -> str:
+    """Recognize only configured modes; absent/ambiguous matches are automatic.
 
-    Returns "playful", "protector", "self", or "" (no clear mode).
-    Requires at least 2 keyword hits to claim a mode.
+    R08: original word matching is scoped to authored selections. Whole-label
+    recognition without vocabulary is an explicitly authorized generalization.
     """
-    words = set(re.findall(r"[a-z]+", text.lower()))
-    scores = {mode: len(words & kws) for mode, kws in CHARACTER_MODE_KEYWORDS.items()}
-    best = max(scores, key=scores.get)
-    if scores[best] >= 2:
-        return best
-    return ""
-
+    from .srg_character_modes import recognize_mode
+    return recognize_mode(text, character_modes or ())
 
 def relational_amplitude(state: "SRGMemoryState") -> float:
     """Smallest honest agent-relational scalar from a per-memory SRG state.
@@ -411,6 +400,7 @@ def build_memory_srg(
     content_hash: int,
     character_mode: str = "",
     is_seed: bool = False,
+    character_bands: Dict[str, int] | None = None,
 ) -> SRGMemoryState:
     """One-call factory used by fabric.py at ingest time.
 
@@ -432,6 +422,7 @@ def build_memory_srg(
         coherence=coherence,
         phase_duration=phase_duration,
         character_mode=character_mode,
+        character_bands=character_bands,
     )
     freq = golden_tower_frequency(band)
     gamma = master_equation_gamma(freq)

@@ -458,7 +458,8 @@ class NativeGenesisCompletionWitness:
         require_genesis(value["contract"] == cls.CONTRACT and type(value["version"]) is int and
                         value["version"] == cls.VERSION and value["origin"] == cls.ORIGIN,
                         "unsupported fresh completion discriminator")
-        profile = exact_object(value["qualified_deployment_profile"], " ".join(f.name for f in fields(QualifiedDeploymentProfile)), "qualified profile")
+        from .native_retention_contract import deployment_profile_from_payload
+        profile = deployment_profile_from_payload(value["qualified_deployment_profile"])
         require_genesis(isinstance(value["initial_memberships"], list), "initial memberships must be an array")
         from .genesis_contracts import uuid_text
         uuid_text(value["native_core_id"], "native_core_id")
@@ -474,7 +475,7 @@ class NativeGenesisCompletionWitness:
             typed["character_seed_completions"] = tuple(GenesisAgentSeedCompletion.from_payload(entry)
                 for entry in value["character_seed_completions"])
         typed["native_core_id"] = UUID(value["native_core_id"])
-        typed["qualified_deployment_profile"] = QualifiedDeploymentProfile(**profile)
+        typed["qualified_deployment_profile"] = profile
         typed["runtime_scope_plans"] = ordered_runtime_plans(value["runtime_scope_plans"])
         typed["initial_memberships"] = tuple(GenesisMembershipReference.from_payload(m) for m in value["initial_memberships"])
         for key in ("contract", "version", "origin"):

@@ -198,6 +198,11 @@ class LegacyFabricPostWriteAdapter:
         if not (deps.owner._srg_enable and context.srg_state and context.eid is not None):
             return
         try:
+            # A native public retry may have a partially/applied pair owned by
+            # that operation. Direct/legacy calls retain their original law.
+            resume = getattr(deps.srg_runtime, "resume_public_collision", None)
+            if resume is not None and resume():
+                return
             from .srg_engine import SRGMemoryState, collision
 
             new_normalized = context.embedding / (np.linalg.norm(context.embedding) + 1e-12)
@@ -250,6 +255,86 @@ class LegacyFabricPostWriteAdapter:
         except Exception as exc:
             deps.owner._log.debug("Failed to process SRG collision for eid=%s: %s", context.eid, exc)
 
+    def _prepare_hivemind_packet(self, context):
+        from .collective_models import ResonancePacket
+        deps = self._deps
+        owner = deps.owner
+        emit_ok = True
+        skip_reason = None
+        provenance_class = None
+        try:
+            view = deps.memory_access.get_current(int(context.eid))
+            if view is not None:
+                emit_ok = not (
+                    view.governance.non_shareable
+                    or view.governance.collective_export_blocked
+                )
+                if not emit_ok:
+                    skip_reason = "governance: non_shareable or export_blocked"
+                if view.provenance.collective_echo:
+                    provenance_class = "collective_echo"
+                    emit_ok = False
+                    skip_reason = "governance: collective provenance (echo invariant)"
+        except Exception as exc:
+            deps.hivemind_log.exception(
+                "Hivemind packet governance evaluation failed ws=%s agent=%s eid=%s: %s",
+                context.workspace_id, context.agent_id, context.eid, exc,
+            )
+        coherence = float(context.debug.get("coherence", 0.0) or 0.0)
+        if emit_ok and coherence >= 0.15:
+            embedding_hash = ""
+            try:
+                embedding_hash = hashlib.md5(context.embedding.tobytes()).hexdigest()[:12]
+            except Exception as exc:
+                owner._log.debug("Failed to compute embedding hash: %s", exc)
+            resonance_score = None
+            loop_type = None
+            try:
+                view = deps.memory_access.get_current(int(context.eid))
+                if view is not None:
+                    resonance_score = view.payload.get("resonance_score")
+                    loop_type = view.payload.get("loop_type")
+            except Exception as exc:
+                owner._log.debug("Failed to extract resonance data for packet: %s", exc)
+            drift = drift_direction = seed_id = None
+            try:
+                character_state = owner.character_store.load_state(context.workspace_id, context.agent_id)
+                if character_state:
+                    drift = character_state.drift_score
+                    drift_direction = character_state.drift_direction
+                    seed_id = character_state.seed_id
+            except Exception as exc:
+                owner._log.debug("Failed to load character state for packet: %s", exc)
+            srg = context.srg_state or {}
+            packet = ResonancePacket(
+                workspace_id=context.workspace_id,
+                agent_id=context.agent_id,
+                domain_id=context.chosen_domain,
+                source_eid=int(context.eid),
+                summary=str(context.summary),
+                embedding_hash=embedding_hash,
+                cycle_stage=str(context.tri_mod.get("cycle_stage", "")),
+                identity_state=str(context.tri_mod.get("identity_state", "")),
+                coherence=coherence,
+                stability_delta=float(context.stability_delta),
+                corridor_angle_deg=context.phase_durations.get("corridor_angle_deg"),
+                corridor_duration_steps=int(context.phase_durations.get("corridor_duration_steps", 0)),
+                phase_duration_steps=int(context.phase_durations.get("phase_duration_steps", 0)),
+                motifs=list(context.motif_ids),
+                created_motif=context.created_motif,
+                state_symbol=context.state_symbol,
+                resonance_score=float(resonance_score) if resonance_score is not None else None,
+                loop_type=str(loop_type) if loop_type else None,
+                drift_score=float(drift) if drift is not None else None,
+                drift_direction=str(drift_direction) if drift_direction else None,
+                seed_id=str(seed_id) if seed_id else None,
+                srg_band=srg.get("R_band"),
+                srg_heartbeat_class=srg.get("heartbeat_class"),
+                srg_is_crystal=bool(srg.get("is_crystal", False)),
+            )
+            return packet, coherence, provenance_class, None
+        return None, coherence, provenance_class, (skip_reason if not emit_ok else "coherence_below_threshold")
+
     def _run_hivemind(self, context: FabricPostWriteContext) -> None:
         deps = self._deps
         owner = deps.owner
@@ -257,79 +342,8 @@ class LegacyFabricPostWriteAdapter:
             try:
                 from .collective_models import ResonancePacket
 
-                emit_ok = True
-                skip_reason = None
-                provenance_class = None
-                try:
-                    view = deps.memory_access.get_current(int(context.eid))
-                    if view is not None:
-                        emit_ok = not (
-                            view.governance.non_shareable
-                            or view.governance.collective_export_blocked
-                        )
-                        if not emit_ok:
-                            skip_reason = "governance: non_shareable or export_blocked"
-                        if view.provenance.collective_echo:
-                            provenance_class = "collective_echo"
-                            emit_ok = False
-                            skip_reason = "governance: collective provenance (echo invariant)"
-                except Exception as exc:
-                    deps.hivemind_log.exception(
-                        "Hivemind packet governance evaluation failed ws=%s agent=%s eid=%s: %s",
-                        context.workspace_id, context.agent_id, context.eid, exc,
-                    )
-                coherence = float(context.debug.get("coherence", 0.0) or 0.0)
-                if emit_ok and coherence >= 0.15:
-                    embedding_hash = ""
-                    try:
-                        embedding_hash = hashlib.md5(context.embedding.tobytes()).hexdigest()[:12]
-                    except Exception as exc:
-                        owner._log.debug("Failed to compute embedding hash: %s", exc)
-                    resonance_score = None
-                    loop_type = None
-                    try:
-                        view = deps.memory_access.get_current(int(context.eid))
-                        if view is not None:
-                            resonance_score = view.payload.get("resonance_score")
-                            loop_type = view.payload.get("loop_type")
-                    except Exception as exc:
-                        owner._log.debug("Failed to extract resonance data for packet: %s", exc)
-                    drift = drift_direction = seed_id = None
-                    try:
-                        character_state = owner.character_store.load_state(context.workspace_id, context.agent_id)
-                        if character_state:
-                            drift = character_state.drift_score
-                            drift_direction = character_state.drift_direction
-                            seed_id = character_state.seed_id
-                    except Exception as exc:
-                        owner._log.debug("Failed to load character state for packet: %s", exc)
-                    srg = context.srg_state or {}
-                    packet = ResonancePacket(
-                        workspace_id=context.workspace_id,
-                        agent_id=context.agent_id,
-                        domain_id=context.chosen_domain,
-                        source_eid=int(context.eid),
-                        summary=str(context.summary),
-                        embedding_hash=embedding_hash,
-                        cycle_stage=str(context.tri_mod.get("cycle_stage", "")),
-                        identity_state=str(context.tri_mod.get("identity_state", "")),
-                        coherence=coherence,
-                        stability_delta=float(context.stability_delta),
-                        corridor_angle_deg=context.phase_durations.get("corridor_angle_deg"),
-                        corridor_duration_steps=int(context.phase_durations.get("corridor_duration_steps", 0)),
-                        phase_duration_steps=int(context.phase_durations.get("phase_duration_steps", 0)),
-                        motifs=list(context.motif_ids),
-                        created_motif=context.created_motif,
-                        state_symbol=context.state_symbol,
-                        resonance_score=float(resonance_score) if resonance_score is not None else None,
-                        loop_type=str(loop_type) if loop_type else None,
-                        drift_score=float(drift) if drift is not None else None,
-                        drift_direction=str(drift_direction) if drift_direction else None,
-                        seed_id=str(seed_id) if seed_id else None,
-                        srg_band=srg.get("R_band"),
-                        srg_heartbeat_class=srg.get("heartbeat_class"),
-                        srg_is_crystal=bool(srg.get("is_crystal", False)),
-                    )
+                packet, coherence, provenance_class, skip_reason = self._prepare_hivemind_packet(context)
+                if packet is not None:
                     convergence = owner._get_collective_field(context.workspace_id).append_packet(
                         packet, embedding=context.embedding,
                     )
@@ -355,7 +369,7 @@ class LegacyFabricPostWriteAdapter:
                         workspace_id=context.workspace_id, agent_id=context.agent_id,
                         domain_id=context.chosen_domain, source_eid=int(context.eid),
                         packet_emitted=False, gate_outcome="skipped",
-                        skip_reason=skip_reason if not emit_ok else "coherence_below_threshold",
+                        skip_reason=skip_reason,
                         coherence=coherence, provenance_class=provenance_class,
                     )
             except Exception as exc:
@@ -598,6 +612,9 @@ def run_bridge_suggestions(
     exactly.  BridgeRegistry errors intentionally propagate: this helper
     preserves the legacy post-write failure topology.
     """
+    from .motif_options import from_prepared
+    if not from_prepared(context).memory:
+        return
     tear = float(context.tri_mod.get("tearing_risk", 0.0))
     probability = float(context.tri_mod.get("bridge_p", 0.08)) * (1.0 - 0.40 * tear)
     threshold = float(context.tri_mod.get("bridge_sim", 0.86)) + (0.03 * tear)

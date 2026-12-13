@@ -179,3 +179,105 @@ __all__ = [
     "CharacterDriftPostWriteRequest", "CharacterDriftRuntimePort",
     "LegacyCharacterDriftRuntime", "persist_character_drift_state",
 ]
+
+
+# Native operation recovery metadata; the measurement equations above are unchanged.
+from dataclasses import asdict
+from hashlib import sha256
+import json
+from pathlib import Path
+
+from .atomic_publication import publish_if_absent, replace_if_exact_predecessor
+
+FIELD = "_native_character_measurements_v1"
+
+
+def _read(path):
+    raw = path.read_bytes() if path.exists() else None
+    value = json.loads(raw) if raw is not None else {}
+    if not isinstance(value, dict) or not isinstance(value.get(FIELD, {}), dict):
+        raise ValueError("malformed native Character recovery envelope")
+    return raw, value
+
+
+def _publish(path, before, value):
+    content = json.dumps(value, indent=2, sort_keys=True, allow_nan=False).encode("utf-8")
+    if before is None:
+        publish_if_absent(path, content)
+        if path.read_bytes() != content:
+            raise ValueError("Character state appeared during native measurement")
+    else:
+        replace_if_exact_predecessor(path, before, content)
+
+
+def save_with_recovery(path, state, native_measurement=None):
+    """Preserve pending evidence on ordinary saves; optionally add one result."""
+    path = Path(path)
+    before, previous = _read(path)
+    pending = dict(previous.get(FIELD, {}))
+    if native_measurement is not None:
+        key, record = native_measurement
+        if key in pending and pending[key] != record:
+            raise ValueError("native Character measurement identity conflict")
+        pending[key] = record
+    value = state.to_dict()
+    if pending:
+        value[FIELD] = pending
+    _publish(path, before, value)
+
+
+class NativeCharacterMeasurementRecovery:
+    def __init__(self, store, identity, request, seed_id):
+        self.store = store
+        self.path = Path(store._state_path(request.workspace_id, request.agent_id))
+        self.binding = dict(identity=list(identity), request=asdict(request), seed_id=seed_id)
+        self.key = sha256(json.dumps(list(identity), ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    def recover(self):
+        from .character import CharacterSeed
+        _, value = _read(self.path)
+        record = value.get(FIELD, {}).get(self.key)
+        if record is None:
+            return None
+        if record.get("binding") != self.binding:
+            raise ValueError("native Character measurement request changed")
+        result = CharacterDriftMeasurementResult(
+            CharacterDriftMeasurementStatus(record["status"]),
+            seed=CharacterSeed.from_dict(record["seed"]),
+            drift=record["drift"], high_drift=record["high_drift"],
+        )
+        if not result.measured or result.seed.seed_id != self.binding["seed_id"]:
+            raise ValueError("invalid native Character measurement result")
+        return result
+
+    def persistence_store(self, result):
+        record = dict(binding=self.binding, status=result.status.value,
+            seed=result.seed.to_dict(), drift=dict(result.drift), high_drift=result.high_drift)
+        owner, receipt = self.store, (self.key, record)
+        class BoundStateSave:
+            def save_state(self, workspace_id, state):
+                owner.save_state(workspace_id, state, _native_measurement=receipt)
+        return BoundStateSave()
+
+
+def complete_native_character_measurement(store, workspace_id, agent_id, core_id, operation_key):
+    """Release only this validated COMPLETE public operation's recovery record."""
+    path = Path(store._state_path(workspace_id, agent_id))
+    before, value = _read(path)
+    pending = value.get(FIELD, {})
+    remaining = {}
+    for key, record in pending.items():
+        binding = record["binding"]
+        identity = binding["identity"]
+        request = binding["request"]
+        if not (identity[0] == core_id and identity[2] == operation_key
+                and request["workspace_id"] == workspace_id and request["agent_id"] == agent_id):
+            remaining[key] = record
+    if len(remaining) == len(pending):
+        return
+    if remaining:
+        value[FIELD] = remaining
+    else:
+        value.pop(FIELD, None)
+    _publish(path, before, value)

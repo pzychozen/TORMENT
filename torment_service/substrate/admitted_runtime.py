@@ -1,7 +1,7 @@
-"""5AB local Genesis owner. Admitted resources are not cached permissions.
+"""Admitted Genesis resources are not cached permissions.
 
 Historical qualification belongs to admission/audit. Current authority belongs
-to short use/effect observations. This module is deliberately experimental.
+to short use/effect observations. Private-owner bindings remain distinct.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import threading
 from uuid import UUID
+from dataclasses import dataclass
+from types import MappingProxyType
 
 from ..diagnostic_query_timing import timed
 from .errors import SubstrateConfigurationError
@@ -20,8 +22,17 @@ _maintenance_owner = ContextVar('5ab_closed_maintenance_owner',default=None)
 
 
 
+@dataclass(frozen=True)
+class AdmittedOwnerScope:
+    """An immutable private-owner binding, never numerical or mutable authority."""
+    epoch: object
+    workspace: str
+    agent: str
+    scope: object
+
+
 class AdmittedRuntime:
-    def __init__(self, owner, session):
+    def __init__(self, owner, session, *, allow_roster=False):
         from .genesis_recovery import recover_active_native_genesis, _project_recovered_genesis_workspace
         from .root_profile import RootProfileGenerationRef
         self.owner, self.session = owner, session
@@ -34,14 +45,24 @@ class AdmittedRuntime:
                                schema_capabilities=0, full_audits=0)
         self.authority = recover_active_native_genesis(data_root=owner.authority_facts.data_root,
             expected_completion=owner._genesis_completion)
+        from .production_native_owner import _resolve_exact_agreement, _native_agreement_parts
+        self.agreement = _resolve_exact_agreement(owner.authority_facts.data_root, owner._effective_profile)
+        state, witness = _native_agreement_parts(self.agreement)
+        if state != self.authority.selector_state or witness != self.authority.core_inspection.witness:
+            raise SubstrateConfigurationError('admitted Genesis agreement changed')
         self.completion = self.authority.completion
         value = self.completion.expanded_intent.payload()
         agents = self.completion.expanded_intent.initial_agents()
-        if len(agents) != 1:
+        if not agents or (len(agents) != 1 and not allow_roster):
             raise SubstrateConfigurationError('admitted runtime requires one Genesis character')
         self.workspace = value['workspace']['workspace_id']
-        self.agent = agents[0]['agent_id']
+        self.agent = agents[0]['agent_id'] if len(agents) == 1 else None
         self.runtime = _project_recovered_genesis_workspace(self.authority,self.workspace)
+        self.owner_scopes = MappingProxyType({a['agent_id']: AdmittedOwnerScope(
+            self.epoch, self.workspace, a['agent_id'], self.runtime.lookup_private(a['agent_id']))
+            for a in agents})
+        if len(self.owner_scopes) != len(agents):
+            raise SubstrateConfigurationError('duplicate admitted private owner')
         self.profile = RootProfileGenerationRef(**{
             k: UUID(v) if k.endswith('_id') else v
             for k,v in self.completion.root_profile.payload().items()})
@@ -55,14 +76,24 @@ class AdmittedRuntime:
 
     def require(self, workspace=None, agent=None, token=None):
         self.owner._require_open()
-        self.session.guard(namespace=False)
+        # Structural/physical evidence belongs to the retained session. Current
+        # SQL authority is checked at public, phase and transaction boundaries;
+        # nested capability checks do not reconstruct that same observation.
+        self.session.require_owned()
         if (workspace is not None and workspace != self.workspace
-                or agent is not None and agent != self.agent):
+                or agent is not None and agent not in self.owner_scopes):
             raise SubstrateConfigurationError('admitted operation belongs to another scope')
         current = getattr(self.session,'_operation_token',None)
         if current is None or token is not None and token is not current:
             raise SubstrateConfigurationError('admitted operation capability expired')
         return current
+
+    def private_owner(self, workspace, agent):
+        self.require(workspace, agent)
+        scope = self.owner_scopes[agent]
+        if scope.epoch is not self.epoch:
+            raise SubstrateConfigurationError('private owner capability expired')
+        return scope
 
     def resources(self, workspace=None):
         self.require(workspace)
@@ -88,9 +119,14 @@ class AdmittedRuntime:
             return None
         if not self._checking:
             self.require()
-        self.session.guard(namespace=False)
+        self.session.require_owned()
         self.statistics['schema_capabilities'] += 1
         return self.session.schema
+
+    def revalidate(self, *, with_authority=False):
+        self.require()
+        self.authorize('native-authority-use')
+        return (self.agreement, self.authority) if with_authority else self.agreement
 
     @timed('admitted.current_authorization')
     def authorize(self, label):
@@ -296,7 +332,11 @@ def identity_write(store, identity):
     resource.require(identity.workspace_id,identity.agent_id)
     if Path(store.data_dir).resolve()!=resource.authority.data_root:
         raise SubstrateConfigurationError('identity store belongs to another home')
-    current=store.read_strict_for_onboarding(identity.workspace_id,identity.agent_id)
+    current=store.read_strict_for_onboarding(identity.workspace_id,identity.agent_id,allow_runtime_overlay=True)
+    # Validate the proposed mutable shape before publishing it, while the
+    # existing owner/root checks and stable projection still govern authority.
+    from ..external_owner_json import owner_bytes
+    store.identity_from_strict_json(owner_bytes(identity.to_dict()),allow_runtime_overlay=True)
     if current is None or store.stable_identity_projection(current)!=store.stable_identity_projection(identity):
         raise SubstrateConfigurationError('close the admitted owner before stable identity maintenance')
     resource.authorize('identity-overlay-effect')

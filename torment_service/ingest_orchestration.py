@@ -77,6 +77,10 @@ class PreparedFabricIngest:
     survival_steps: float = 0.0
     tearing_risk: float = 0.0
     half_life_multiplier: float = 1.0
+    # R11: external character inputs observed after ordinary preparation.
+    # None denotes a historical receipt with no captured input, not a reload.
+    derived_role_multiplier: Mapping[str, float] | None = None
+    derived_seed_eids: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         # Empty summary is a legacy-valid tool-result case.  The carrier must
@@ -89,6 +93,12 @@ class PreparedFabricIngest:
             if not isinstance(value, Mapping):
                 raise ValueError(f"{name} must be a mapping")
             object.__setattr__(self, name, MappingProxyType(dict(value)))
+        if self.derived_role_multiplier is not None:
+            if not isinstance(self.derived_role_multiplier, Mapping):
+                raise ValueError("derived_role_multiplier must be a mapping or None")
+            object.__setattr__(self, "derived_role_multiplier", MappingProxyType(dict(self.derived_role_multiplier)))
+        if self.derived_seed_eids is not None:
+            object.__setattr__(self, "derived_seed_eids", tuple(self.derived_seed_eids))
         if self.srg_state is not None:
             if not isinstance(self.srg_state, Mapping):
                 raise ValueError("srg_state must be a mapping or None")
@@ -196,6 +206,12 @@ def serialize_prepared_fabric_ingest(prepared: PreparedFabricIngest) -> dict[str
             "half_life_multiplier": float(prepared.half_life_multiplier),
         },
     }
+    # Additive optional receipt facts. Absence round-trips byte-equivalently
+    # through the old canonical mapping; existing receipts are never rewritten.
+    if prepared.derived_role_multiplier is not None:
+        payload["facts"]["derived_role_multiplier"] = dict(prepared.derived_role_multiplier)
+    if prepared.derived_seed_eids is not None:
+        payload["facts"]["derived_seed_eids"] = list(prepared.derived_seed_eids)
     try:
         json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError) as exc:
@@ -255,6 +271,8 @@ def deserialize_prepared_fabric_ingest(payload: Mapping[str, Any]) -> PreparedFa
             in_corridor=facts["in_corridor"], survival_steps=float(facts["survival_steps"]),
             tearing_risk=float(facts["tearing_risk"]),
             half_life_multiplier=float(facts["half_life_multiplier"]),
+            derived_role_multiplier=(dict(facts["derived_role_multiplier"]) if "derived_role_multiplier" in facts else None),
+            derived_seed_eids=(tuple(facts["derived_seed_eids"]) if "derived_seed_eids" in facts else None),
         )
     except (KeyError, TypeError, ValueError, UnicodeError) as exc:
         raise PreparedFabricIngestReceiptError("prepared receipt is malformed") from exc

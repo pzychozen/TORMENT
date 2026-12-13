@@ -5,6 +5,8 @@ module consumes that decision; it never initializes or mutates selector/core
 state, and it contains no request-controlled backend choice.
 """
 from __future__ import annotations
+from .substrate.native_retention_contract import deployment_profile_from_payload, native_retention_enabled
+from .substrate.native_retention_runtime import NativeRetentionRuntimeBinding
 from .substrate.live_cleanup import live_owner_operations, LiveCleanupError
 from .diagnostic_query_timing import timed
 
@@ -216,10 +218,10 @@ def load_public_runtime_configuration_from_host_environment() -> PublicRuntimeCo
         payload = json.loads(profile_text)
     except (TypeError, json.JSONDecodeError) as exc:
         raise PublicRuntimeStartupRefused("host deployment proof configuration is invalid") from exc
-    if not isinstance(payload, Mapping) or set(payload) != _HOST_PROFILE_FIELDS:
+    if not isinstance(payload, Mapping) or set(payload) not in (_HOST_PROFILE_FIELDS, _HOST_PROFILE_FIELDS | {"retention_contract"}):
         raise PublicRuntimeStartupRefused("host deployment proof configuration is invalid")
     try:
-        profile = QualifiedDeploymentProfile(**dict(payload))
+        profile = deployment_profile_from_payload(dict(payload))
         return PublicRuntimeConfiguration(
             effective_profile=profile,
             admission_descriptor_path=descriptor_path,
@@ -616,11 +618,14 @@ class PublicTormentRuntime:
         return value
 
 
+from .numerical_continuity import guarded as numerical_guarded
+
+
 @live_owner_operations
 class NativePublicTormentRuntime(PublicTormentRuntime):
     """NATIVE_AGREEMENT runtime using R2 ingest and B5-A3 query contexts."""
 
-    _SUPPORTED_SPINE_OPERATIONS = frozenset({"ingest", "tool_result_ingest", "query_memory"})
+    _SUPPORTED_SPINE_OPERATIONS = frozenset({"ingest", "tool_result_ingest", "query_memory", "collective_reingest"})
     _KEYED_MUTATIONS = frozenset({"ingest", "tool_result_ingest"})
 
     def __init__(self, *, cognition_fabric: TormentFabric, native_owner: NativeProductionResourceOwner) -> None:
@@ -629,6 +634,8 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
             cognition_fabric=cognition_fabric,
             native_owner=native_owner,
         )
+        from .motif_options import from_environment
+        self._motif_launch_options = from_environment()
         self._workspace_views: dict[str, NativePublicWorkspaceView] = {}
         self._side_store = _FabricDerivedMemorySideStore(cognition_fabric)
         cognition_fabric._install_legacy_materialization_fence(
@@ -658,8 +665,15 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
         idempotency_key: str | None = None,
         path: str | None = None,
     ) -> None:
-        if vars(self).get('_live_session') is not None and operation not in {'ingest', 'query_memory'}:
+        session = vars(self).get('_live_session')
+        if session is not None and session.execution_policy == 'fast-solo' and operation not in {'ingest', 'query_memory'}:
             raise NativePublicOperationRefused('fast-solo supports private ingest and query_memory; use standard for other routes')
+        if path == "full" and (session is None or session.execution_policy == 'standard'):
+            # The original full Spine path is a read-only role pipeline, even
+            # when an operation name normally denotes a fast-path mutation.
+            from .spine import OPERATION_REGISTRY
+            if operation in OPERATION_REGISTRY:
+                return
         if operation not in self._SUPPORTED_SPINE_OPERATIONS:
             raise NativePublicOperationRefused(
                 f"native public operation '{operation}' is refused before effect"
@@ -673,8 +687,63 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
                 "native public mutation requires Idempotency-Key before cognition"
             )
 
-    def create_agent(self, workspace_id: str, agent_id: str, seed: Mapping[str, Any] | None = None) -> Any:
-        if seed is not None:
+    def close(self):
+        host = vars(self).get('_qualified_host')
+        if host is None:
+            return super().close()
+        # Use the same outer gate as worker operations, before runtime/owner
+        # locks. Closing never creates another admitted operation.
+        with host.gate:
+            return super().close()
+
+
+    def get_character_state(self, workspace_id, agent_id):
+        self._active_runtime(workspace_id).lookup_private(agent_id)
+        state = self.cognition_fabric.character_store.load_state(workspace_id, agent_id)
+        from .motif_options import for_owner
+        if state is None or for_owner(self.cognition_fabric, workspace_id, agent_id).memory:
+            return state
+        # A saved snapshot can predate the participation switch.  Observe the
+        # existing OFF geometry without rewriting that historical state or
+        # advancing cognition; advisory consumers must not see frozen influence.
+        measured = self.measure_character_drift(workspace_id, agent_id)
+        observation_fields = (
+            'drift_score', 'drift_direction', 'distance_to_seed',
+            'seed_basin_phi', 'seed_basin_kappa', 'seed_basin_tension',
+            'seed_basin_role', 'core_count', 'relational_count', 'situational_count',
+        )
+        return replace(state, **{name: measured[name] for name in observation_fields})
+
+    def get_kernel_runtime_context(self, workspace_id, agent_id):
+        self._active_runtime(workspace_id).lookup_private(agent_id)
+        return self.cognition_fabric.get_kernel_runtime_context(workspace_id, agent_id)
+
+    def get_srg_relational_signal(self, workspace_id, agent_id):
+        self._active_runtime(workspace_id).lookup_private(agent_id)
+        return self.cognition_fabric.get_srg_relational_signal(workspace_id, agent_id)
+
+    def measure_character_drift(self, workspace_id, agent_id):
+        from .substrate.native_cognition_access import measure_character_drift
+        return measure_character_drift(self, workspace_id, agent_id)
+
+    @property
+    def _hivemind_enable(self):
+        return self.cognition_fabric._hivemind_enable
+
+    def _get_collective_field(self, workspace_id):
+        # The existing JSONL field belongs to an already admitted workspace.
+        # It never grants permission to materialize a legacy memory graph.
+        self._workspace_view(workspace_id)
+        return self.cognition_fabric._get_collective_field(workspace_id)
+
+    @numerical_guarded
+    def reingest_convergence(self,workspace_id:str,target_agent_id:str,event_id:str,*,echo_strength_override=None,_test_boundary=None):
+        from .substrate.native_collective_delivery import reingest_native_convergence
+        return reingest_native_convergence(self,workspace_id,target_agent_id,event_id,
+            echo_strength_override=echo_strength_override,_test_boundary=_test_boundary)
+
+    def create_agent(self, workspace_id: str, agent_id: str, seed: Mapping[str, Any] | None = None, *, initial_overlay: Mapping[str, float] | None = None) -> Any:
+        if seed is not None or initial_overlay is not None:
             raise NativePublicOperationRefused("native public agent creation is refused before legacy graph creation")
         return self._prepare_native_agent(workspace_id, agent_id)
 
@@ -684,11 +753,14 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
             raise NativePublicOperationRefused("native public workspace domain mutation is refused before effect")
         return view
 
+    @numerical_guarded
     def ingest(self, workspace_id: str, agent_id: str, text: str, **kwargs: Any) -> dict[str, Any]:
         key = kwargs.pop("public_mutation_key", None)
+        completion_binding = kwargs.pop("_completion_binding", None)
         self.preflight_spine_operation("ingest", idempotency_key=key, path="fast")
         scope = kwargs.pop("scope", "private")
-        if vars(self).get('_live_session') is not None and scope != 'private':
+        session = vars(self).get('_live_session')
+        if session is not None and session.execution_policy == 'fast-solo' and scope != 'private':
             raise NativePublicOperationRefused('fast-solo supports private writes; use standard for shared writes')
         domain_id = kwargs.pop("domain_id", None)
         if scope == "private":
@@ -730,17 +802,16 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
                     raise NativePublicOperationRefused(
                         "native private ingest routing embedding has the wrong admitted dimension"
                     )
-                ranked = view.router.rank_domains(routing_embedding, top_k=1)
+                from .motif_options import for_owner
+                ranked = (view.router.rank_domains(routing_embedding, top_k=1)
+                    if for_owner(self.cognition_fabric, workspace_id, agent_id).memory else
+                    [DomainScore(domain_id=d, score=0.0) for d in view.domains][:1])
                 if not ranked:
                     raise NativePublicOperationRefused(
                         "native private ingest has no admitted shared-domain route"
                     )
                 domain_id = ranked[0].domain_id
             self._require_shared_scope(workspace_id, domain_id)
-        if bool(view.domain_policies.get(domain_id, {}).get("auto_merge_motifs", False)):
-            raise NativePublicOperationRefused(
-                "native public ingest refuses an unqualified auto-merge motif policy before cognition"
-            )
         request = NativePublicIngestRequest(
             workspace_id=workspace_id,
             agent_id=agent_id,
@@ -760,9 +831,61 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
         )
         if kwargs:
             raise TypeError(f"unsupported native public ingest arguments: {sorted(kwargs)}")
-        return self._executor.execute(request)
+        if native_retention_enabled(self.native_owner._effective_profile):
+            self.native_owner.recover_retention(workspace_id=workspace_id,agent_id=agent_id)
+        if completion_binding is None:
+            return self._executor.execute(request)
+        return self._executor.execute(request, _completion_binding=completion_binding)
 
+    @numerical_guarded
     @timed("query.native")
+    def _motif_workflow(self, workspace_id, domain_id, agent_id, action, **kwargs):
+        # Domain-only requests retain their historical shared-domain meaning.
+        # Private requests must name the owner; never guess from motif IDs.
+        if agent_id is None:
+            self._require_shared_scope(workspace_id, domain_id)
+        else:
+            self._prepare_native_agent(workspace_id, agent_id)
+            private_domain = self._private_motif_domain(workspace_id, agent_id)
+            if private_domain is None:
+                self._require_shared_scope(workspace_id, domain_id)
+            elif domain_id != private_domain:
+                raise NativePublicOperationRefused("private motif workflow domain is not admitted")
+        view = self._workspace_view(workspace_id)
+        from .motif_options import for_owner
+        options = (self._motif_launch_options if agent_id is None else
+            for_owner(self.cognition_fabric, workspace_id, agent_id))
+        allow_new = options.memory and options.merging is not False
+        if action == 'decide' and kwargs.get('decision', '').strip().lower() == 'approve' and not allow_new:
+            # Finish an already committed merge even when the next session has
+            # switched motifs OFF. A normal OFF refusal precedes the mutating
+            # phase, so it does not poison the admitted live session.
+            with self.native_owner._write_operation(workspace_id=workspace_id) as reader:
+                committed = reader.motif_maintenance(data_dir=self.cognition_fabric.data_dir,
+                    workspace_id=workspace_id, domain_id=domain_id, agent_id=agent_id,
+                    action='committed', policy={}, suggestion_id=kwargs['suggestion_id'])
+            if not committed:
+                raise ValueError('motif merging is disabled for this owner')
+        with self.native_owner._write_operation(workspace_id=workspace_id) as writer:
+            return writer.motif_maintenance(data_dir=self.cognition_fabric.data_dir,
+                workspace_id=workspace_id, domain_id=domain_id, agent_id=agent_id,
+                action=action, policy=options.policy(view.domain_policies.get(domain_id, {})),
+                allow_new_merge=allow_new, **kwargs)
+
+    def motif_entropy(self, workspace_id, domain_id, *, agent_id=None):
+        result = self._motif_workflow(workspace_id, domain_id, agent_id, "entropy")
+        return dict(result, workspace_id=workspace_id, domain_id=domain_id, agent_id=agent_id)
+
+    def list_motif_merges(self, workspace_id, domain_id, status="suggested", limit=200, *, agent_id=None):
+        items = self._motif_workflow(workspace_id, domain_id, agent_id, "list", status=status, limit=limit)
+        return dict(workspace_id=workspace_id, domain_id=domain_id, agent_id=agent_id, count=len(items), items=items)
+
+    def decide_motif_merge(self, workspace_id, domain_id, suggestion_id, decision, note="", *,
+                          agent_id=None, _test_fail_after=None):
+        result = self._motif_workflow(workspace_id, domain_id, agent_id, "decide",
+            suggestion_id=suggestion_id, decision=decision, note=note, _test_fail_after=_test_fail_after)
+        return dict(workspace_id=workspace_id, domain_id=domain_id, agent_id=agent_id, result=result)
+
     def query(
         self,
         workspace_id: str,
@@ -786,6 +909,7 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
                     _native_workspace_view=view,
                     _native_identity=identity,
                     _native_public=True,
+                      _native_character_observation=lambda: self.measure_character_drift(workspace_id, agent_id),
                     **kwargs,
                 )
         except NativeQueryReadRefused as exc:
@@ -813,6 +937,9 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
             raise NativePublicOperationRefused("native public agent scope is not admitted") from exc
         if scope.runtime_scope.workspace_id != workspace_id:
             raise NativePublicOperationRefused("native public workspace is not admitted")
+        from .motif_options import bind_owner
+        if (workspace_id, agent_id) not in vars(self.cognition_fabric).get("_motif_character_options", {}):
+            bind_owner(self.cognition_fabric, workspace_id, agent_id, self._motif_launch_options)
         return self.cognition_fabric.prepare_native_cognition_agent(workspace_id, agent_id)
 
     def _private_motif_domain(self, workspace_id: str, agent_id: str) -> str | None:
@@ -927,6 +1054,18 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
         scope = private if prepared.scope == "private" else runtime.lookup_shared(prepared.domain_id).fabric_routing_scope
         identity = self._prepare_native_agent(prepared.workspace_id, prepared.agent_id)
         view = self._workspace_view(prepared.workspace_id)
+        from .motif_options import from_prepared, seed_was_motifless
+        motif_options = from_prepared(prepared)
+        view = replace(view, domain_policies=MappingProxyType({
+            domain: MappingProxyType(motif_options.policy(policy))
+            for domain, policy in view.domain_policies.items()}))
+        retention = native_retention_enabled(self.native_owner._effective_profile)
+        if bool(self.cognition_fabric._compress_enable) != retention:
+            raise NativePublicOperationRefused("selected compression differs from admitted retention profile")
+        retention_binding = None
+        if retention:
+            private_domain = _private_motif_domains(runtime)[prepared.agent_id]
+            retention_binding = NativeRetentionRuntimeBinding(private, private_domain)
         external = NativePostWriteExternalDependencies(
             owner=self.cognition_fabric,
             workspace=view,
@@ -955,6 +1094,11 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
             embedder_provider=prepared.embedding_provider,
             embedder_model=prepared.embedding_model,
             side_store=self._side_store,
+            # Absence is an old prepared operation: preserve its original
+            # empty inputs rather than inventing earlier external-owner facts.
+            role_multiplier=prepared.derived_role_multiplier or {},
+            seed_eids=prepared.derived_seed_eids or (),
+            motif_memory_enabled=motif_options.memory,
         )
         if prepared.scope == "shared":
             agent_key = self.cognition_fabric._agent_key(prepared.workspace_id, prepared.agent_id)
@@ -987,14 +1131,16 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
             )
             return NativePostWriteQualificationConfiguration(
                 routing_scope=scope,
-                profile=NativePostWriteQualificationProfile.core_staging_with_shared_integrated_default(),
+                profile=(NativePostWriteQualificationProfile.with_native_retention(shared=True) if retention
+                         else NativePostWriteQualificationProfile.core_staging_with_shared_integrated_default()),
+                retention_binding=retention_binding,
                 external=shared_external,
                 derived_runtime_template=None,
                 motif_suggestion_maintenance_required=False,
                 persistent_trajectory_evidence_required=False,
                 checkpoint_snapshots_required=False,
                 bridge_suggestions_required=False,
-                deep_memory_required=False,
+                deep_memory_required=retention,
                 shared_mood_drift_binding=NativeSharedTriggerMoodDriftBinding(private, template),
                 shared_trajectory_evidence_binding=NativeSharedTrajectoryEvidenceBinding(
                     str(shared_artifact_root), resolve_trajectory_format(),
@@ -1085,14 +1231,19 @@ class NativePublicTormentRuntime(PublicTormentRuntime):
         )
         return NativePostWriteQualificationConfiguration(
             routing_scope=scope,
-            profile=NativePostWriteQualificationProfile.core_staging_with_i4f_private_tail(),
+            profile=(NativePostWriteQualificationProfile.with_native_retention() if retention
+                     else NativePostWriteQualificationProfile.core_staging_with_i4f_private_tail()),
+            retention_binding=retention_binding,
             external=private_external,
             derived_runtime_template=template,
-            motif_suggestion_maintenance_required=False,
+            motif_suggestion_maintenance_required=(motif_options.memory and
+                bool(prepared.debug.get("private_motif_workflow_owner_qualified", False))),
+            private_motif_workflow_owner_qualified=bool(prepared.debug.get("private_motif_workflow_owner_qualified", False)),
+            allow_motifless_seed=seed_was_motifless(self.native_owner),
             persistent_trajectory_evidence_required=True,
             checkpoint_snapshots_required=True,
             bridge_suggestions_required=True,
-            deep_memory_required=False,
+            deep_memory_required=retention,
             private_trajectory_evidence_binding=NativePrivateTrajectoryEvidenceBinding(
                 str(private_artifact_root), resolve_trajectory_format(),
             ),
@@ -1197,6 +1348,16 @@ def _create_public_runtime_standard(
             from .substrate.local_runtime import retain_partial_construction
             retain_partial_construction(root, owner, fabric)
             raise
+        if owner is not None and native_retention_enabled(owner._effective_profile):
+            # This contract is admitted only through fresh Genesis. Recovery is
+            # explicit startup work; a later query never repairs native records.
+            try:
+                intent=owner._genesis_completion.expanded_intent.payload()
+                owner.recover_retention(workspace_id=intent['workspace']['workspace_id'])
+            except BaseException:
+                from .substrate.local_runtime import retain_partial_construction
+                retain_partial_construction(root,owner,fabric)
+                raise
         _RUNTIME_CACHE[root] = runtime
         return runtime
 
@@ -1380,6 +1541,10 @@ def _close_failed_live_startup(runtime, root, lock, owner_thread):
     if errors:raise LiveCleanupError(errors,released=complete) from errors[0][1]
 
 
+from .substrate.post_write_health import integrity_entry
+
+
+@integrity_entry
 def create_public_runtime(data_root: str | Path, configuration: PublicRuntimeConfiguration | None = None) -> PublicTormentRuntime:
     from .substrate.local_runtime import create_local_or_standard
     return create_local_or_standard(data_root, configuration)

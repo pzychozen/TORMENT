@@ -221,9 +221,15 @@ def _legacy_runtime(values, seed, state, sources_and_vectors, *, motif_present=T
             list(seed.seed_eids), ["aria"], 0.9, 1, 1,
         )
     graph = SimpleNamespace(entities=entities, _emb_by_eid=cache)
+    # Match the real legacy registry's field projection as well as its centroid.
+    # The old stand-in omitted radius, hiding that difference while both
+    # Character paths passed coherence_field=None.
+    from torment_service.motifs import MotifRegistry
+    registry = SimpleNamespace(motifs=motifs, _member_embedding=cache.get)
+    registry._motif_radius = lambda motif: MotifRegistry._motif_radius(registry, motif)
     return LegacyCharacterDriftRuntime(
         character_enabled=True, drift_every=5, seed_id=seed.seed_id,
-        store=_Store(seed, state), graph=graph, motif_registry=SimpleNamespace(motifs=motifs),
+        store=_Store(seed, state), graph=graph, motif_registry=registry,
     )
 
 

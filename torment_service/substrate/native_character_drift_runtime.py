@@ -18,6 +18,7 @@ import numpy as np
 from torment_service.character import (
     CharacterDriftMemoryObservation,
     CharacterSeed,
+    character_field_observation,
     measure_drift_from_observations,
 )
 from torment_service.character_drift_runtime import (
@@ -49,8 +50,15 @@ class NativeCharacterDriftRuntimeConfiguration:
     character_enabled: bool
     drift_every: int
     embedding_cache_enabled: bool = True
+    recovery_identity: tuple[str, str, str] | None = None
+    motif_memory_enabled: bool = True
+    allow_motifless_seed: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.motif_memory_enabled) is not bool:
+            raise ValueError("motif_memory_enabled must be Boolean")
+        if type(self.allow_motifless_seed) is not bool:
+            raise ValueError("allow_motifless_seed must be Boolean")
         for name in ("workspace_id", "agent_id", "domain_id"):
             if not isinstance(getattr(self, name), str) or not getattr(self, name):
                 raise ValueError(f"{name} must be non-empty")
@@ -66,6 +74,11 @@ class NativeCharacterDriftRuntimeConfiguration:
             raise ValueError("character_enabled must be a boolean")
         if not isinstance(self.drift_every, int) or isinstance(self.drift_every, bool):
             raise ValueError("drift_every must be an integer")
+        if self.recovery_identity is not None and (
+            not isinstance(self.recovery_identity, tuple) or len(self.recovery_identity) != 3
+            or any(not isinstance(value, str) or not value for value in self.recovery_identity)
+        ):
+            raise ValueError("native Character recovery requires core, namespace and operation identities")
         if type(self.embedding_cache_enabled) is not bool:
             raise ValueError("embedding_cache_enabled must be a boolean")
 
@@ -113,11 +126,11 @@ class NativeCharacterDriftRuntime:
         if not seed_id:
             raise SubstrateConfigurationError("Character baseline seed is unavailable")
         seed = self._store.load_seed(config.workspace_id, seed_id)
-        if seed is None or not seed.seed_motif_id:
+        if seed is None or (not seed.seed_motif_id and not (config.allow_motifless_seed and seed.seed_eids)):
             raise SubstrateConfigurationError("Character baseline seed is unavailable")
         observations = tuple(
             CharacterDriftMemoryObservation(view.eid, view.payload)
-            for view in self._memory_enumeration.list_current()
+            for view in self._participating_memories()
         )
         prior = self._store.load_state(config.workspace_id, config.agent_id)
         drift = measure_drift_from_observations(
@@ -148,6 +161,22 @@ class NativeCharacterDriftRuntime:
             distance_to_seed=float(drift["distance_to_seed"]),
         )
 
+    def measure_for_observation(self, *, current_step: int) -> dict[str, Any]:
+        """Existing native drift calculation, without persisting Character state."""
+        config = self._configuration
+        seed = self._store.load_seed(config.workspace_id, config.seed_id)
+        if seed is None:
+            raise SubstrateConfigurationError("Character observation seed is unavailable")
+        observations = tuple(CharacterDriftMemoryObservation(view.eid, view.payload)
+                             for view in self._participating_memories())
+        return measure_drift_from_observations(
+            observations=observations, cached_embedding=self._cached_embedding,
+            seed_centroid=lambda average: self._seed_centroid(seed, average),
+            coherence_field=self._field_observation(), seed=seed, agent_id=config.agent_id,
+            current_step=current_step,
+            previous_state=self._store.load_state(config.workspace_id, config.agent_id),
+        )
+
     def measure_for_post_write(
         self, request: CharacterDriftPostWriteRequest,
     ) -> CharacterDriftMeasurementResult:
@@ -167,39 +196,67 @@ class NativeCharacterDriftRuntime:
         if not seed_id:
             return CharacterDriftMeasurementResult(CharacterDriftMeasurementStatus.SEED_UNAVAILABLE)
         seed = self._store.load_seed(request.workspace_id, seed_id)
-        if seed is None or not seed.seed_motif_id:
+        if seed is None or (not seed.seed_motif_id and not (config.allow_motifless_seed and seed.seed_eids)):
             return CharacterDriftMeasurementResult(CharacterDriftMeasurementStatus.SEED_UNAVAILABLE)
         if request.storage_outcome != "CREATED_NEW":
             return CharacterDriftMeasurementResult(
                 CharacterDriftMeasurementStatus.REINFORCED_EFFECTIVE_NOOP, seed=seed,
             )
 
+        recovery = None
+        if config.recovery_identity is not None:
+            from torment_service.character_drift_runtime import NativeCharacterMeasurementRecovery
+            recovery = NativeCharacterMeasurementRecovery(self._store, config.recovery_identity, request, seed_id)
+            recovered = recovery.recover()
+            if recovered is not None:
+                return recovered
+
         observations = [
             CharacterDriftMemoryObservation(view.eid, view.payload)
-            for view in self._memory_enumeration.list_current()
+            for view in self._participating_memories()
         ]
         prior = self._store.load_state(request.workspace_id, request.agent_id)
         drift = measure_drift_from_observations(
             observations=observations,
             cached_embedding=self._cached_embedding,
             seed_centroid=lambda average: self._seed_centroid(seed, average),
-            coherence_field=None,
+            coherence_field=self._field_observation(),
             seed=seed,
             agent_id=request.agent_id,
             current_step=request.current_step,
             previous_state=prior,
         )
-        from .live_session import namespace_boundary
-        namespace_boundary('character-state-persist')
-        persist_character_drift_state(
-            store=self._store, workspace_id=request.workspace_id, agent_id=request.agent_id,
-            seed_id=seed_id, previous_state=prior, current_step=request.current_step, drift=drift,
-        )
         high = _high_drift(seed, drift)
-        return CharacterDriftMeasurementResult(
+        result = CharacterDriftMeasurementResult(
             CharacterDriftMeasurementStatus.CHARACTER_GRAVITY_CORRECTION_REQUIRED if high
             else CharacterDriftMeasurementStatus.MEASURED,
             seed=seed, drift=drift, high_drift=high,
+        )
+        from .live_session import namespace_boundary
+        namespace_boundary('character-state-persist')
+        persist_character_drift_state(
+            store=(recovery.persistence_store(result) if recovery is not None else self._store),
+            workspace_id=request.workspace_id, agent_id=request.agent_id,
+            seed_id=seed_id, previous_state=prior, current_step=request.current_step, drift=drift,
+        )
+        return result
+
+    def _participating_memories(self):
+        from torment_service.motif_options import is_motif_anchor
+        return tuple(view for view in self._memory_enumeration.list_current()
+                     if self._configuration.motif_memory_enabled or not is_motif_anchor(view.payload))
+
+    def _field_observation(self):
+        config = self._configuration
+        if not config.motif_memory_enabled:
+            return None
+        return character_field_observation(
+            self._motif_reader.project_coherence_field_rows(
+                motif_alias_namespace_id=config.motif_alias_namespace_id,
+                domain_id=config.domain_id,
+                semantic_scope_id=config.semantic_scope_id,
+                expected_dimension=config.expected_dimension,
+            )
         )
 
     def _cached_embedding(self, eid: int) -> np.ndarray | None:
@@ -218,7 +275,7 @@ class NativeCharacterDriftRuntime:
             motif_alias_namespace_id=self._configuration.motif_alias_namespace_id,
             domain_id=self._configuration.domain_id,
             semantic_scope_id=self._configuration.semantic_scope_id,
-        )
+        ) if self._configuration.motif_memory_enabled else ()
         for motif in motifs:
             if motif.read_model.runtime_motif_id == seed.seed_motif_id:
                 return np.asarray(motif.read_model.centroid, dtype=np.float32)

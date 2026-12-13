@@ -247,7 +247,7 @@ class CharacterStore:
         )
 
     @staticmethod
-    def seed_from_strict_json(raw: bytes) -> CharacterSeed:
+    def seed_from_strict_json(raw: bytes, *, allow_motifless: bool = False) -> CharacterSeed:
         """Strict owner document, without CharacterSeed.from_dict defaults."""
         value = _owner_json.strict_object(raw)
         _owner_json.exact_keys(value, CharacterSeed.__dataclass_fields__, "Character seed")
@@ -266,7 +266,9 @@ class CharacterStore:
             _owner_json.integer(eid, "seed EID", minimum=0)
         _owner_json.require(len(set(eids)) == len(eids), "duplicate seed EIDs")
         motif = value["seed_motif_id"]
-        _owner_json.require(type(motif) is str and bool(eids) == bool(motif), "partial Character linkage")
+        _owner_json.require(type(allow_motifless) is bool, "motifless linkage selection must be Boolean")
+        _owner_json.require(type(motif) is str and (bool(eids) == bool(motif) or
+            (allow_motifless and bool(eids) and motif == "")), "partial Character linkage")
         if motif:
             _owner_json.nonempty_text(motif, "seed_motif_id")
         return CharacterSeed(**value)
@@ -300,16 +302,18 @@ class CharacterStore:
                             _owner_json.exact_json(CharacterStore.stable_seed_projection(expected)),
                             "Character definition conflicts with intent")
 
-    def read_seed_strict_for_onboarding(self, workspace_id: str, seed_id: str) -> Optional[CharacterSeed]:
+    def read_seed_strict_for_onboarding(self, workspace_id: str, seed_id: str, *,
+                                       allow_motifless: bool = False) -> Optional[CharacterSeed]:
         raw = _owner_json.read_optional_owner(self._onboarding_seed_path(workspace_id, seed_id))
         if raw is None:
             return None
-        seed = self.seed_from_strict_json(raw)
+        seed = self.seed_from_strict_json(raw, allow_motifless=allow_motifless)
         _owner_json.require(seed.seed_id == seed_id, "Character seed ID conflicts with requested path")
         return seed
 
     def create_or_verify_seed_definition(
         self, workspace_id: str, expected_definition: Mapping[str, Any], *, created_ts: int,
+        allow_motifless: bool = False,
     ) -> CharacterSeed:
         """Publish an unplanted definition, or retain a matching later owner.
 
@@ -319,13 +323,13 @@ class CharacterStore:
         """
         expected = self._unplanted_definition(expected_definition, created_ts)
         path = self._onboarding_seed_path(workspace_id, expected.seed_id)
-        existing = self.read_seed_strict_for_onboarding(workspace_id, expected.seed_id)
+        existing = self.read_seed_strict_for_onboarding(workspace_id, expected.seed_id, allow_motifless=allow_motifless)
         if existing is None:
             parent = os.path.realpath(os.path.dirname(path))
             _owner_json.require(parent.startswith(self.data_dir + os.sep), "Character owner escaped data root")
             os.makedirs(parent, exist_ok=True)
             publish_if_absent(path, _owner_json.owner_bytes(expected.to_dict()))
-            existing = self.read_seed_strict_for_onboarding(workspace_id, expected.seed_id)
+            existing = self.read_seed_strict_for_onboarding(workspace_id, expected.seed_id, allow_motifless=allow_motifless)
         _owner_json.require(existing is not None, "Character definition publication is absent")
         self._verify_seed_definition(existing, expected)
         return existing
@@ -333,6 +337,7 @@ class CharacterStore:
     def finalize_or_verify_seed_linkage(
         self, workspace_id: str, expected_definition: Mapping[str, Any], *, created_ts: int,
         seed_eids: tuple[int, ...], seed_motif_id: str,
+        allow_motifless: bool = False,
     ) -> CharacterSeed:
         """Apply supplied native linkage only to the exact unplanted predecessor.
 
@@ -343,11 +348,11 @@ class CharacterStore:
         _owner_json.require(type(seed_eids) is tuple and bool(seed_eids), "final linkage requires an EID tuple")
         successor = expected.to_dict()
         successor.update(seed_eids=list(seed_eids), seed_motif_id=seed_motif_id)
-        finalized = self.seed_from_strict_json(_owner_json.owner_bytes(successor))
+        finalized = self.seed_from_strict_json(_owner_json.owner_bytes(successor), allow_motifless=allow_motifless)
         path = self._onboarding_seed_path(workspace_id, expected.seed_id)
         raw = _owner_json.read_optional_owner(path)
         _owner_json.require(raw is not None, "Character definition must exist before finalization")
-        existing = self.seed_from_strict_json(raw)
+        existing = self.seed_from_strict_json(raw, allow_motifless=allow_motifless)
         self._verify_seed_definition(existing, expected)
         if _owner_json.exact_json(existing.to_dict()) == _owner_json.exact_json(successor):
             return existing
@@ -356,7 +361,7 @@ class CharacterStore:
         # Compare the exact observed bytes, allowing existing JSON whitespace
         # while preventing a concurrent owner change from being overwritten.
         replace_if_exact_predecessor(path, raw, _owner_json.owner_bytes(successor))
-        observed = self.read_seed_strict_for_onboarding(workspace_id, expected.seed_id)
+        observed = self.read_seed_strict_for_onboarding(workspace_id, expected.seed_id, allow_motifless=allow_motifless)
         _owner_json.require(observed is not None and _owner_json.exact_json(observed.to_dict()) ==
                             _owner_json.exact_json(finalized.to_dict()), "Character finalization verification failed")
         return observed
@@ -402,10 +407,25 @@ class CharacterStore:
         with open(p, "r", encoding="utf-8") as f:
             return CharacterState.from_dict(json.load(f))
 
-    def save_state(self, workspace_id: str, state: CharacterState) -> None:
+    def save_state(self, workspace_id: str, state: CharacterState, *, _native_measurement=None) -> None:
         p = self._state_path(workspace_id, state.agent_id)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         state.updated_ts = _now_ts()
+        # R17: carry pending native recovery evidence across ordinary state
+        # saves. Old state files and unkeyed legacy writes retain their path.
+        from .character_drift_runtime import FIELD, save_with_recovery
+        pending = False
+        if _native_measurement is None and os.path.exists(p):
+            try:
+                with open(p, "r", encoding="utf-8") as existing:
+                    pending = FIELD in json.load(existing)
+            except (ValueError, UnicodeError):
+                # Preserve the prior ordinary save behavior for legacy files.
+                # A keyed native publication still validates its predecessor.
+                pending = False
+        if _native_measurement is not None or pending:
+            save_with_recovery(p, state, _native_measurement)
+            return
         with open(p, "w", encoding="utf-8") as f:
             json.dump(state.to_dict(), f, indent=2, sort_keys=True)
 
@@ -477,6 +497,14 @@ def plant_seed(
     # Split seed text into embeddable concepts
     concepts = _split_seed_text(seed.seed_text)
 
+    # Use the existing centre-crystal factory only for explicitly enabled SRG seeds.
+    # Native Genesis passes its frozen declaration through its own planter.
+    seed_srg = None
+    if str(os.environ.get("TORMENT_SRG_ENABLE", "0")).strip().lower() in ("1", "true", "yes", "on"):
+        from .srg_engine import srg_crystal_enabled, create_crystal_state
+        if srg_crystal_enabled():
+            seed_srg = create_crystal_state().to_dict()
+
     # Embed and spawn each concept as a canon memory
     eids: List[int] = []
     embeddings: List[np.ndarray] = []
@@ -500,6 +528,7 @@ def plant_seed(
                 "character_name": seed.character_name,
                 "tier": "core_identity",
                 "seed_concept_index": i,
+                **({"srg": dict(seed_srg)} if seed_srg is not None else {}),
             },
         )
         eids.append(int(eid))
@@ -710,6 +739,21 @@ def measure_drift_from_observations(
     }
 
 
+def character_field_observation(motif_rows):
+    """Project the existing live motif field into Character's read-only view.
+
+    The seed motif identifies the observation point; this does not choose a
+    memory's compression membership or change the centroid-based drift law.
+    """
+    from types import SimpleNamespace
+    from torment_service.coherence_field import compute_coherence_field
+
+    rows = compute_coherence_field(motif_rows)
+    return SimpleNamespace(last_result={"motifs": {
+        row["motif_id"]: row for row in rows
+    }})
+
+
 def measure_drift(
     *,
     graph,            # MemoryGraph (private graph for this agent)
@@ -720,7 +764,12 @@ def measure_drift(
     current_step: int,
     previous_state: Optional[CharacterState] = None,
 ) -> Dict[str, Any]:
-    """Measure Character drift through the exact legacy graph/cache path."""
+    """Measure Character drift through the legacy graph/cache and live field."""
+    if coherence_field is None:
+        from torment_service.motif_runtime import LegacyMotifRuntimeAdapter
+        coherence_field = character_field_observation(
+            LegacyMotifRuntimeAdapter(motif_registry).project_coherence_field_rows()
+        )
     observations = [
         CharacterDriftMemoryObservation(int(eid), ent.payload or {})
         for eid, ent in graph.entities.items()
@@ -1039,6 +1088,7 @@ def assemble_character_context(
     agent_id: str,
     hits: List[Dict[str, Any]],
     drift_info: Optional[Dict[str, Any]] = None,
+    motif_memory_enabled: bool = True,
 ) -> Dict[str, Any]:
     """Enrich query hits with tier-aware weighting and seed context.
 
@@ -1058,6 +1108,15 @@ def assemble_character_context(
     }
 
     for h in hits:
+        from .motif_options import is_motif_anchor
+        if not motif_memory_enabled and is_motif_anchor(h):
+            # Preserve the record/type/provenance. This is historical recall,
+            # not an active derived-identity input while its mechanism is OFF.
+            h['motif_participation'] = False
+            h['character_tier_weight'] = 1.0
+            h['character_weighted_score'] = float(h.get('final_score', 0.0))
+            tier_hits.setdefault('historical', []).append(h)
+            continue
         half_life = float(h.get("half_life", 30.0))
         _payload = h.get("payload") or {}
         # Try payload if top-level half_life not available
