@@ -7,10 +7,8 @@ Requires placeholder-only provider environment templates without browser secret 
 Then validates Solo template contracts and the shared native Hive client guards.
 The executable native Hive flow is covered by check_forge_hivemind.py.
 
-Section discovery:
-    - solo                  — function generateSolo(...)        [function signature]
-    - native_hive_client    — shared template for Window, Basic Hive and Broadcast
-    - historical legacy Hive fences remain recognized for older Forge snapshots
+Native and legacy generators can coexist. Check their actual function bodies and
+the shared helpers that generate their output.
 
 Runs manually and in the existing CodeQL workflow on pushes and pull requests.
 
@@ -63,13 +61,17 @@ def check_whole_file(source: bytes) -> List[str]:
     return failures
 
 
-# S2 covers the retired browser fields and the two existing env-template forms.
+# S2 covers the retired browser fields and the provider environment templates.
 # Environment variable names and SDK os.environ reads remain legitimate.
 PROVIDER_SECRET_INPUT_IDS = ("claude-key", "openai-key")
 PROVIDER_ENV_KEYS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY")
 
 
-def check_provider_secrets(source: str) -> List[str]:
+def one_placeholder(values: List[str]) -> bool:
+    return len(values) == 1 and re.fullmatch(r"""\s*(['"])your_key_here\1\s*""", values[0]) is not None
+
+
+def check_provider_secrets(source: str, functions: Dict[str, str]) -> List[str]:
     """Keep provider credentials outside Forge-owned input and output state."""
     failures: List[str] = []
     for field_id in PROVIDER_SECRET_INPUT_IDS:
@@ -80,34 +82,43 @@ def check_provider_secrets(source: str) -> List[str]:
             )
 
     for key in PROVIDER_ENV_KEYS:
-        # Solo renders Linux and CMD from the same llmVars literal.
-        bindings = re.findall(
-            rf"""llmVars\s*\.\s*push\s*\((?=[^;]*['"]{key}['"])[^;]*;""",
-            source,
-        )
+        # Each Solo generator independently emits both shell formats.
         literal_binding = (
             rf"""llmVars\s*\.\s*push\s*\(\s*\{{\s*key\s*:\s*['"]{key}['"]"""
             r"""\s*,\s*val\s*:\s*['"]your_key_here['"]\s*\}\s*\)\s*;"""
         )
-        if len(bindings) != 1 or not re.fullmatch(literal_binding, bindings[0]):
-            failures.append(
-                f"  Solo {key} must have one literal your_key_here binding; "
-                "do not interpolate a browser value."
+        for name in ("generateSolo", "generateNativeSolo"):
+            if name not in functions:
+                continue
+            bindings = re.findall(
+                rf"""llmVars\s*\.\s*push\s*\((?=[^;]*['"]{key}['"])[^;]*;""",
+                functions[name],
             )
+            if len(bindings) != 1 or not re.fullmatch(literal_binding, bindings[0]):
+                failures.append(f"  {name}: {key} must have one literal your_key_here binding.")
 
         if '// <<< BEGIN native_hive_client >>>' in source:
-            binding = re.search(r'const hiveCredentials = (.*?);', source, re.S)
-            if binding is None or not re.search(
-                rf"key:'{key}',val:'your_key_here'", binding.group(1)
-            ):
+            hive = functions.get("generateNativeHivemind", functions["generateHivemind"])
+            binding = re.search(r'const hiveCredentials = (.*?);', hive, re.S)
+            values = re.findall(
+                rf"""\{{\s*key\s*:\s*['"]{key}['"]\s*,\s*val\s*:\s*([^}}]*)\}}""",
+                binding[1] if binding else "",
+            )
+            if not one_placeholder(values):
                 failures.append(f"  Native Hivemind {key} must remain a literal placeholder.")
+            if "generateNativeHivemind" in functions:
+                # Legacy Hive gets its environment pairs from this shared helper.
+                helper = functions["creatorLanguageVars"]
+                values = re.findall(rf"""\[\s*['"]{key}['"]\s*,\s*([^\]]*)\]""", helper)
+                if not one_placeholder(values) or "creatorLanguageVars()" not in functions["generateHivemind"]:
+                    failures.append(f"  Legacy Hivemind {key} must use the literal placeholder.")
             continue
         # Historical Hivemind emitted each shell command directly. Require the whole literal
         # statement, not just a placeholder fallback within a dynamic expression.
         for command in ("export", "set"):
             statements = re.findall(
                 rf"""envOutput\s*\+=\s*['"\x60]{command}\s+{key}\b[^\r\n]*""",
-                source,
+                functions["generateHivemind"],
             )
             literal_command = (
                 rf"""envOutput\s*\+=\s*(['"]){command}\s+{key}=your_key_here"""
@@ -125,11 +136,6 @@ def check_provider_secrets(source: str) -> List[str]:
 # Section discovery
 # ---------------------------------------------------------------------------
 
-FUNCTION_SIGNATURES = [
-    ("solo",     r"^function generateSolo\s*\("),
-    ("hivemind", r"^function generateHivemind\s*\("),
-]
-
 # Fence-comment sub-sections inside generateHivemind.
 # Each entry: (section_name, begin_fence_regex, end_fence_regex)
 HIVEMIND_FENCES = [
@@ -140,25 +146,17 @@ HIVEMIND_FENCES = [
 
 
 def find_function_sections(lines: List[str]) -> Dict[str, Tuple[int, int]]:
-    """Return {section_name: (start_line, end_line)} for top-level generator functions."""
-    starts: List[Tuple[str, int]] = []
-    for name, pattern in FUNCTION_SIGNATURES:
-        pat = re.compile(pattern)
-        for i, ln in enumerate(lines, 1):
-            if pat.search(ln):
-                starts.append((name, i))
-                break
-    if not starts:
-        return {}
-
-    starts.sort(key=lambda x: x[1])
+    """Each top-level Forge function ends before the next declaration or script end."""
     sections: Dict[str, Tuple[int, int]] = {}
-    for idx, (name, start) in enumerate(starts):
-        end = starts[idx + 1][1] - 1 if idx + 1 < len(starts) else len(lines)
-        if name == 'solo':
-            end = next((i - 1 for i in range(start, end + 1)
-                if lines[i - 1].startswith('let lastHivemindGeneration')), end)
-        sections[name] = (start, end)
+    name = None
+    start = 0
+    for i, line in enumerate([*lines, "</script>"], 1):
+        match = re.match(r"^function (\w+)\s*\(", line)
+        if match or line.startswith("</script>"):
+            if name is not None:
+                sections[name] = (start, i - 1)
+            name = match[1] if match else None
+            start = i
     return sections
 
 
@@ -190,8 +188,8 @@ def find_fence_sections(
 # Guards
 # ---------------------------------------------------------------------------
 
-ALL_SECTIONS = ["solo", "hivemind_window", "hivemind_basic_hive", "hivemind_broadcast"]
-DOCTRINAL_SOLO_LIKE = ["solo", "hivemind_basic_hive"]  # no /switch laundering applies
+ALL_SECTIONS = ["solo", "legacy_solo", "hivemind_window", "hivemind_basic_hive", "hivemind_broadcast"]
+DOCTRINAL_SOLO_LIKE = ["solo", "legacy_solo", "hivemind_basic_hive"]  # no /switch laundering applies
 FIELD_SHAPE_ALL = ALL_SECTIONS  # all emitted Python must speak the TORMENT shapes
 
 # Patterns that MUST NOT appear.
@@ -382,24 +380,36 @@ def main() -> int:
     print("[PASS] whole_file")
 
     text = raw.decode("utf-8")
-    failures = check_provider_secrets(text)
+    lines = text.splitlines()
+    fn_sections = find_function_sections(lines)
+    split = "generateNativeSolo" in text or "generateNativeHivemind" in text
+    native_hive = '// <<< BEGIN native_hive_client >>>' in text
+    solo_name = "generateNativeSolo" if split else "generateSolo"
+    hive_name = "generateNativeHivemind" if split else "generateHivemind"
+    prefix = "buildNativeHivemind" if split else "buildHivemind"
+    required = {"generateSolo", "generateHivemind", solo_name, hive_name}
+    if split:
+        required.add("creatorLanguageVars")
+        if not native_hive:
+            print("error: missing native_hive_client fence", file=sys.stderr)
+            return 2
+    if native_hive:
+        required.update((prefix + "GenesisRequest", prefix + "Client"))
+    missing = required.difference(fn_sections)
+    if missing:
+        print(f"error: missing Forge functions: {sorted(missing)}", file=sys.stderr)
+        return 2
+    functions = {name: "\n".join(lines[s - 1:e]) for name, (s, e) in fn_sections.items()}
+    failures = check_provider_secrets(text, functions)
     if failures:
         print("[FAIL] provider_secrets:")
         for failure in failures:
             print(failure)
         return 1
     print("[PASS] provider_secrets")
-    lines = text.splitlines()
-
-    fn_sections = find_function_sections(lines)
-    if "solo" not in fn_sections or "hivemind" not in fn_sections:
-        print("error: generateSolo or generateHivemind not found — HTML shape changed?",
-              file=sys.stderr)
-        return 2
-
-    native_hive = '// <<< BEGIN native_hive_client >>>' in text
-    fence_sections = {} if native_hive else find_fence_sections(lines, fn_sections["hivemind"])
-    expected_fenced = set() if native_hive else {"hivemind_window", "hivemind_basic_hive", "hivemind_broadcast"}
+    legacy_hive = split or not native_hive
+    fence_sections = find_fence_sections(lines, fn_sections["generateHivemind"]) if legacy_hive else {}
+    expected_fenced = {name for name, _, _ in HIVEMIND_FENCES} if legacy_hive else set()
     missing_fences = expected_fenced - set(fence_sections.keys())
     if missing_fences:
         print(f"error: missing fence sub-sections inside generateHivemind: "
@@ -407,9 +417,11 @@ def main() -> int:
         return 2
 
     sections: Dict[str, Tuple[int, int]] = {
-        "solo": fn_sections["solo"],
+        "solo": fn_sections[solo_name],
         **fence_sections,
     }
+    if split:
+        sections["legacy_solo"] = fn_sections["generateSolo"]
 
     print(f"Checking {HTML_PATH.name}")
     for n, (s, e) in sections.items():
@@ -418,7 +430,7 @@ def main() -> int:
 
     all_pass = True
     if native_hive:
-        hive = text.split('let lastHivemindGeneration', 1)[1].split('function switchTab(', 1)[0]
+        hive = "\n".join(functions[name] for name in (prefix + "GenesisRequest", hive_name, prefix + "Client"))
         required = ['version:2', 'hivemind_initial_v1', 'class HiveClient:',
             '"PENDING_WRITE"', '"NOT_ATTEMPTED"', '"COMPLETE"', 'Idempotency-Key',
             'def retry(self)', 'self.mode == "broadcast"', 'self.mode != "window"',
